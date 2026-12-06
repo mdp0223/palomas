@@ -132,5 +132,16 @@ export const sfx = {
   },
   meta: () => audio.arpegio([659, 880, 1046], { paso: 0.08, vol: 0.2, dur: 0.18 }),
   gano: () => audio.arpegio([523, 659, 784, 1046, 1318], { paso: 0.09, vol: 0.2, dur: 0.3 }),
-  perdio: () => audio.arpegio([392, 330, 262], { paso: 0.15, vol: 0.18, dur: 0.3 })
+  perdio: () => audio.arpegio([392, 330, 262], { paso: 0.15, vol: 0.18, dur: 0.3 }),
+  agarrar: () => audio.tono(380, 0.045, { tipo: 'triangle', vol: 0.1, desliza: 560 }),
+  tomateSplat: () => {
+    audio.ruido(0.16, { freq: 620, q: 0.9, vol: 0.42, tipo: 'bandpass' });
+    audio.tono(185, 0.11, { tipo: 'sine', vol: 0.18, desliza: 65 });
+  },
+  bateAire: () => audio.ruido(0.11, { freq: 900, q: 1.4, vol: 0.2, tipo: 'bandpass' }),
+  bateGolpe: (pleno = false, intensidad = 0.75) => {
+    const k = Math.max(0.18, Math.min(1, intensidad));
+    audio.ruido(0.055 + k * 0.04, { freq: pleno ? 2250 : 1150 + k * 550, q: 1.2, vol: (pleno ? 0.52 : 0.34) * (0.35 + k * 0.65), tipo: 'bandpass' });
+    audio.tono(pleno ? 450 : 210 + k * 110, 0.08 + k * 0.07, { tipo: 'triangle', vol: (pleno ? 0.34 : 0.22) * (0.35 + k * 0.65), desliza: 110 });
+  }
 };

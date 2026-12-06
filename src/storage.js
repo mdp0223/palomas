@@ -51,7 +51,12 @@ const KEY_ACTIVE = 'palomas-jugador';
 function readJson(k, fallback) {
   try {
     const raw = getStorage().getItem(k);
-    return raw ? JSON.parse(raw) : fallback;
+    if (raw == null || raw === '') return fallback;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return typeof fallback === 'string' ? raw : fallback;
+    }
   } catch {
     return fallback;
   }
@@ -64,7 +69,8 @@ function writeJson(k, val) {
 }
 
 export function getPlayers() {
-  return readJson(KEY_PLAYERS, ['Jugador 1']);
+  const list = readJson(KEY_PLAYERS, ['Jugador 1']);
+  return Array.isArray(list) && list.length ? list : ['Jugador 1'];
 }
 
 export function getActivePlayer() {
@@ -91,5 +97,14 @@ export function addPlayer(rawName) {
 
 export function getPlayerStore(name) {
   const key = name === 'Jugador 1' ? 'palomas' : `palomas:${name}`;
-  return createStore(key, { nivel: 1, record: 0, recordReal: 0, partidas: 0, total: 0, laser: true });
+  return createStore(key, {
+    nivel: 1,
+    record: 0,
+    recordReal: 0,
+    partidas: 0,
+    total: 0,
+    laser: true,
+    iaPerfil: 'media',
+    iaSensibilidad: 'alta'
+  });
 }

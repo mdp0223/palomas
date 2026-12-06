@@ -1,210 +1,622 @@
 import * as THREE from 'three';
-import { createPanel, drawText, PX_PER_M } from './ui3d.js';
+import { createPanel, disposeTree, drawText, PX_PER_M } from './ui3d.js';
+import {
+  BaseballBatTracker,
+  closestPointOnSegment,
+  ControllerThrowTracker,
+  createArcPreview,
+  createBaseballBatMesh,
+  createGrenadeMesh,
+  createTomatoMesh,
+  resolveBatBallCollision,
+  TOMATO_RADIUS
+} from './throw-physics.js';
 
-const ZOOM_LEVELS = [1, 2, 4, 8];
-const SCOPE_RADIUS = 0.11;
-const SCOPE_DIST = 0.5;
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 12;
+const BASE_SCOPE_FOV = 42; // 1x = 42° -> 4x = 10.5° -> 8x = 5.25° -> 12x = 3.5°
 const DEG = Math.PI / 180;
+const PALM_TOMATO_OFFSET = new THREE.Vector3(0, 0.038, -0.055);
+const PALM_GRENADE_OFFSET = new THREE.Vector3(0, 0.018, -0.05);
 
 export const WEAPONS = {
-  lanzador: { nombre: 'Lanzador', color: 0xd9a131, desde: 0 },
-  escopeta: { nombre: 'Escopeta', color: 0xc9695a, desde: 10 },
-  automatica: { nombre: 'Ametralladora', color: 0x5f9fd1, desde: 35 }
+  pistola: { nombre: '🎯 Pistola', switchLabel: '🎯 Pistola', color: 0xd9a131, desde: 0 },
+  tomates: { nombre: '🍅 Tomates', switchLabel: '🍅 Tomates', color: 0xe62020, desde: 0 },
+  bate: { nombre: '⚾ Bate', switchLabel: '⚾ Bate · 🍅 otra mano', color: 0xd97706, desde: 0 },
+  escopeta: { nombre: '💥 Escopeta', switchLabel: '💥 Escopeta', color: 0xc9695a, desde: 10 },
+  automatica: { nombre: '🔫 Automática', switchLabel: '🔫 Automática', color: 0x5f9fd1, desde: 35 }
 };
 
-export const GRENADE_UNLOCK_AT = 20;
+export const GRENADE_UNLOCK_AT = 0; // Granadas físicas disponibles desde la 1ra ronda
 export const GRENADES_PER_ROUND = 3;
 const SHOTGUN_CONE = 7 * DEG;
 const AUTO_INTERVAL = 0.15;
 
 export const unlockedWeapons = (total) => Object.keys(WEAPONS).filter((k) => total >= WEAPONS[k].desde);
 
-function buildWeaponMesh(kind = 'lanzador') {
-  const g = new THREE.Group();
-  const accent = WEAPONS[kind].color;
-  const mat = (c) => new THREE.MeshLambertMaterial({ color: c });
+function buildWeaponMesh(kind = 'pistola', { offHand = false } = {}) {
+  if (kind === 'bate' && !offHand) return createBaseballBatMesh();
+  if (kind === 'tomates' || (kind === 'bate' && offHand)) {
+    const g = new THREE.Group();
+    const isBatOffHand = kind === 'bate' && offHand;
+    const ready = createTomatoMesh(isBatOffHand ? 1.08 : 0.96);
+    ready.position.copy(PALM_TOMATO_OFFSET);
+    if (!isBatOffHand) ready.position.y = 0.026;
+    g.add(ready);
+    g.userData.readyTomato = ready;
+    g.userData.baseY = ready.position.y;
+    g.userData.baseScale = ready.scale.x;
+    return g;
+  }
 
-  const box = (w, h, d, c, x, y, z, rx = 0) => {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(c));
+  const g = new THREE.Group();
+  const accent = (WEAPONS[kind] || WEAPONS.pistola).color;
+  const mat = (c, opts = {}) =>
+    new THREE.MeshStandardMaterial({
+      color: c,
+      roughness: opts.roughness ?? 0.34,
+      metalness: opts.metalness ?? 0.65
+    });
+
+  const box = (w, h, d, c, x, y, z, rx = 0, opts = {}) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(c, opts));
     m.position.set(x, y, z);
     m.rotation.x = rx;
     g.add(m);
   };
-  const cyl = (r, len, c, x, y, z) => {
-    const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 14).rotateX(Math.PI / 2), mat(c));
+  const cyl = (r, len, c, x, y, z, opts = {}) => {
+    const m = new THREE.Mesh(
+      new THREE.CylinderGeometry(r, r, len, 16).rotateX(Math.PI / 2),
+      mat(c, { roughness: 0.28, metalness: 0.78, ...opts })
+    );
     m.position.set(x, y, z);
     g.add(m);
   };
 
-  box(0.04, 0.05, 0.16, 0x2b2f36, 0, -0.012, 0.03);
-  box(0.03, 0.09, 0.034, 0x3a3f48, 0, -0.07, 0.085, 0.35);
-  box(0.042, 0.008, 0.12, accent, 0, 0.016, 0.03);
+  // Cuerpo y cañón del arma
+  box(0.044, 0.052, 0.2, 0x262930, 0, -0.012, 0.01, 0, { roughness: 0.32, metalness: 0.68 });
+  box(0.032, 0.095, 0.036, 0x3a3f48, 0, -0.072, 0.085, 0.34, { roughness: 0.82, metalness: 0.1 });
+  box(0.046, 0.008, 0.16, accent, 0, 0.017, 0.01, 0, { roughness: 0.36, metalness: 0.25 });
 
   if (kind === 'escopeta') {
-    cyl(0.009, 0.13, 0x15171a, -0.011, -0.012, -0.105);
-    cyl(0.009, 0.13, 0x15171a, 0.011, -0.012, -0.105);
+    cyl(0.0095, 0.18, 0x15171a, -0.012, -0.012, -0.14);
+    cyl(0.0095, 0.18, 0x15171a, 0.012, -0.012, -0.14);
   } else {
-    cyl(0.011, 0.12, 0x15171a, 0, -0.012, -0.1);
+    cyl(0.0115, 0.18, 0x15171a, 0, -0.012, -0.14);
   }
   if (kind === 'automatica') {
-    box(0.022, 0.07, 0.03, accent, 0, -0.06, -0.02, -0.2);
+    box(0.024, 0.075, 0.032, accent, 0, -0.06, -0.03, -0.2, { roughness: 0.4, metalness: 0.3 });
   }
 
-  const ring = new THREE.Mesh(
-    new THREE.TorusGeometry(kind === 'escopeta' ? 0.022 : 0.013, 0.004, 8, 20),
+  if (kind !== 'escopeta') {
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.013, 0.004, 8, 20),
+      new THREE.MeshBasicMaterial({ color: accent })
+    );
+    ring.position.set(0, -0.012, -0.232);
+    g.add(ring);
+  }
+
+  const flash = new THREE.Mesh(
+    new THREE.SphereGeometry(0.026, 8, 6),
+    new THREE.MeshBasicMaterial({ color: 0xffe066, transparent: true, opacity: 0.9 })
+  );
+  flash.position.set(0, -0.012, -0.245);
+  flash.visible = false;
+  g.add(flash);
+  g.userData.flash = flash;
+
+  // Montura + tubo de mira telescópica física sobre el arma (estilo Ventana Roja: se acerca al ojo)
+  box(0.018, 0.022, 0.026, 0x1c1f26, 0, 0.028, -0.08);
+  box(0.018, 0.022, 0.026, 0x1c1f26, 0, 0.028, 0.03);
+  const scopeTube = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.036, 0.033, 0.25, 24, 1, true).rotateX(Math.PI / 2),
+    mat(0x1f232a)
+  );
+  scopeTube.position.set(0, 0.068, -0.045);
+  g.add(scopeTube);
+
+  // Aro frontal con acento y ocular trasero negro mate para encuadrar cómodo cerca del ojo
+  const frontRim = new THREE.Mesh(
+    new THREE.TorusGeometry(0.0345, 0.0038, 8, 24),
     new THREE.MeshBasicMaterial({ color: accent })
   );
-  ring.position.set(0, -0.012, -0.162);
-  g.add(ring);
+  frontRim.position.set(0, 0.068, -0.17);
+  g.add(frontRim);
 
-  cyl(0.016, 0.11, 0x15171a, 0, 0.038, 0.02);
-  const lens = new THREE.Mesh(new THREE.CircleGeometry(0.013, 20), new THREE.MeshBasicMaterial({ color: 0x5fd0ff }));
-  lens.position.set(0, 0.038, 0.0755);
-  g.add(lens);
+  const eyeCup = new THREE.Mesh(
+    new THREE.RingGeometry(0.031, 0.043, 32),
+    new THREE.MeshBasicMaterial({ color: 0x050505, side: THREE.DoubleSide })
+  );
+  eyeCup.position.set(0, 0.068, 0.0805);
+  g.add(eyeCup);
+
+  const scopeAnchor = new THREE.Group();
+  scopeAnchor.position.set(0, 0.068, 0);
+  g.add(scopeAnchor);
+  g.userData.scopeAnchor = scopeAnchor;
   return g;
 }
 
 export function createWeaponSystem(session, { sfx, juego }) {
-  const { escena, renderer, controles } = session;
-  let zoom = 1;
-  let lastZoom = 4;
-  let stickLatch = 0;
+  const { escena, renderer, controles, vibrar } = session;
+  const realCamCfg = juego.camaraReal || null;
+  let zoom = realCamCfg ? 3.0 : 2.5;
+  let lastZoom = 4.0;
+  let lastZoomTick = Math.round(zoom);
   let btnALatch = false;
   let btnBLatch = false;
   let btnYLatch = false;
 
-  let currentWeapon = 'lanzador';
+  let currentWeapon = 'pistola';
   let laserOn = juego.laser !== false;
   const knownWeapons = unlockedWeapons(juego.total());
   let grenadesUnlocked = juego.total() >= GRENADE_UNLOCK_AT;
+
   const flyingGrenades = [];
+  const flyingTomatoes = [];
+  const splatParticles = [];
+  const arcPreview = createArcPreview(escena, 0xfacc15, 14);
 
-  // Sniper scope render-target lens
-  const scopeGroup = new THREE.Group();
-  scopeGroup.visible = false;
-  escena.add(scopeGroup);
+  // Per-controller 6DoF throw & bat trackers
+  const ctrlState = new WeakMap();
+  const getCtrlState = (ctrl) => {
+    let st = ctrlState.get(ctrl);
+    if (!st) {
+      st = {
+        throwTracker: new ControllerThrowTracker(),
+        batTracker: new BaseballBatTracker(),
+        heldMesh: null,
+        recoilT: 0,
+        flashT: 0,
+        respawnT: 0,
+        lastWindupHapticMs: 0
+      };
+      ctrlState.set(ctrl, st);
+    }
+    return st;
+  };
 
-  const scopeRT = new THREE.WebGLRenderTarget(512, 512);
-  scopeRT.texture.colorSpace = THREE.SRGBColorSpace;
-  const scopeCam = new THREE.PerspectiveCamera(10, 1, 0.05, 60);
+  // Mira óptica montada en el arma (estilo Ventana Roja): mezcla el render 3D virtual (marcadores/efectos)
+  // con la imagen en vivo de la cámara real recortada y ampliada según el zoom del stick analógico!
+  const scopeRig = new THREE.Group();
+  const scopeRT = new THREE.WebGLRenderTarget(512, 512, { samples: 0 });
+  scopeRT.texture.colorSpace = THREE.NoColorSpace;
+  const scopeCam = new THREE.PerspectiveCamera(BASE_SCOPE_FOV / zoom, 1, 0.08, 1200);
+  scopeCam.position.set(0, 0, -0.17);
+  scopeRig.add(scopeCam);
 
-  const lensMesh = new THREE.Mesh(
-    new THREE.CircleGeometry(1, 48),
-    new THREE.MeshBasicMaterial({ map: scopeRT.texture, transparent: true, depthTest: false })
-  );
-  lensMesh.renderOrder = 10;
-  const lensBack = new THREE.Mesh(
-    lensMesh.geometry,
-    new THREE.MeshBasicMaterial({ color: 0x1b2228, transparent: true, opacity: 0.9, depthTest: false })
-  );
-  lensBack.renderOrder = 9;
-  scopeGroup.add(lensBack, lensMesh);
-
-  const reticlePanel = createPanel(0.22, 0.22, () => {});
-  reticlePanel.position.z = 0.002;
-  reticlePanel.material.depthTest = false;
-  reticlePanel.renderOrder = 11;
-  scopeGroup.add(reticlePanel);
-
-  function paintReticle() {
-    reticlePanel.userData.repintar((ctx, w) => {
-      const c = w / 2;
-      const r = w / 2 - 4;
-      ctx.lineWidth = 12;
-      ctx.strokeStyle = '#111';
-      ctx.beginPath();
-      ctx.arc(c, c, r - 6, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = '#ff3b30';
-      ctx.beginPath();
-      ctx.moveTo(c - r * 0.9, c);
-      ctx.lineTo(c - r * 0.12, c);
-      ctx.moveTo(c + r * 0.12, c);
-      ctx.lineTo(c + r * 0.9, c);
-      ctx.moveTo(c, c - r * 0.9);
-      ctx.lineTo(c, c - r * 0.12);
-      ctx.moveTo(c, c + r * 0.12);
-      ctx.lineTo(c, c + r * 0.9);
-      ctx.stroke();
-
-      ctx.fillStyle = '#ff3b30';
-      ctx.beginPath();
-      ctx.arc(c, c, 4, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.font = `900 ${0.03 * PX_PER_M}px system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.lineWidth = 6;
-      ctx.strokeStyle = 'rgba(0,0,0,0.8)';
-      ctx.strokeText(`×${zoom}`, c, c + r * 0.62);
-      drawText(ctx, `×${zoom}`, c, c + r * 0.62, 0.03 * PX_PER_M, '#ffffff', { peso: 900 });
-    });
+  let vidTex = null;
+  if (realCamCfg?.video) {
+    vidTex = new THREE.VideoTexture(realCamCfg.video);
+    vidTex.colorSpace = THREE.NoColorSpace;
+    vidTex.minFilter = THREE.LinearFilter;
+    vidTex.magFilter = THREE.LinearFilter;
   }
-  reticlePanel.scale.setScalar(2 / 0.22);
-  scopeGroup.scale.setScalar(SCOPE_RADIUS);
-  paintReticle();
 
-  function setZoom(next) {
-    if (next === zoom) return;
-    zoom = next;
-    if (zoom > 1) lastZoom = zoom;
-    paintReticle();
-    sfx.toque();
+  const lensMat = new THREE.ShaderMaterial({
+    uniforms: {
+      tRT: { value: scopeRT.texture },
+      tVid: { value: vidTex },
+      useVid: { value: 0 },
+      M: { value: new THREE.Matrix3() },
+      tanS: { value: Math.tan(((BASE_SCOPE_FOV / zoom) * 0.5) * DEG) },
+      tanCam: { value: new THREE.Vector2(1, 1) }
+    },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+    fragmentShader: [
+      'uniform sampler2D tRT; uniform sampler2D tVid; uniform float useVid; uniform mat3 M; uniform float tanS; uniform vec2 tanCam;',
+      'varying vec2 vUv;',
+      'void main(){',
+      '  vec4 v = texture2D(tRT, vUv);',
+      '  vec3 col = v.rgb;',
+      '  if (useVid > 0.5) {',
+      '    vec3 d = M * normalize(vec3((vUv.x * 2.0 - 1.0) * tanS, (vUv.y * 2.0 - 1.0) * tanS, -1.0));',
+      '    vec3 bg = vec3(0.02, 0.03, 0.05);',
+      '    if (d.z < -0.01) {',
+      '      vec2 p = d.xy / (-d.z);',
+      '      vec2 uv = vec2(0.5 + p.x / tanCam.x * 0.5, 0.5 + p.y / tanCam.y * 0.5);',
+      '      if (uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0) bg = texture2D(tVid, uv).rgb;',
+      '    }',
+      '    col = mix(bg, v.rgb, v.a);',
+      '  }',
+      '  gl_FragColor = vec4(col, 1.0);',
+      '}'
+    ].join('\n')
+  });
+
+  const lensMesh = new THREE.Mesh(new THREE.CircleGeometry(0.0315, 40), lensMat);
+  lensMesh.position.set(0, 0, 0.0815);
+  scopeRig.add(lensMesh);
+
+  const reticleCanvas = document.createElement('canvas');
+  reticleCanvas.width = 256;
+  reticleCanvas.height = 256;
+  const reticleTex = new THREE.CanvasTexture(reticleCanvas);
+  const reticleMesh = new THREE.Mesh(
+    new THREE.CircleGeometry(0.0318, 40),
+    new THREE.MeshBasicMaterial({ map: reticleTex, transparent: true, depthWrite: false, fog: false })
+  );
+  reticleMesh.position.set(0, 0, 0.0824);
+  scopeRig.add(reticleMesh);
+
+  let lastReticleZoomTxt = '';
+  function paintReticle(force = false) {
+    const zTxt = zoom >= 10 ? `×${zoom.toFixed(0)}` : `×${zoom.toFixed(1)}`;
+    if (!force && zTxt === lastReticleZoomTxt) return;
+    lastReticleZoomTxt = zTxt;
+    const g = reticleCanvas.getContext('2d');
+    g.clearRect(0, 0, 256, 256);
+
+    // Finas líneas centrales de francotirador + postes gruesos en los bordes (estilo Ventana Roja)
+    g.strokeStyle = 'rgba(0, 0, 0, 0.88)';
+    g.lineWidth = 2;
+    g.beginPath();
+    g.moveTo(0, 128);
+    g.lineTo(256, 128);
+    g.moveTo(128, 0);
+    g.lineTo(128, 256);
+    g.stroke();
+
+    g.lineWidth = 6;
+    g.beginPath();
+    g.moveTo(0, 128);
+    g.lineTo(66, 128);
+    g.moveTo(190, 128);
+    g.lineTo(256, 128);
+    g.moveTo(128, 192);
+    g.lineTo(128, 256);
+    g.stroke();
+
+    // Punto rojo central luminoso
+    g.fillStyle = '#ff3b2a';
+    g.beginPath();
+    g.arc(128, 128, 3.8, 0, Math.PI * 2);
+    g.fill();
+
+    // Borde circular oscuro tipo ocular óptico
+    const vig = g.createRadialGradient(128, 128, 102, 128, 128, 128);
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(0.86, 'rgba(0,0,0,0.22)');
+    vig.addColorStop(1, 'rgba(0,0,0,1)');
+    g.fillStyle = vig;
+    g.fillRect(0, 0, 256, 256);
+
+    // Indicador nítido del nivel de zoom actual en la parte inferior del lente
+    g.font = '800 22px ui-monospace, Menlo, Consolas, monospace';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.lineWidth = 5;
+    g.strokeStyle = 'rgba(0,0,0,0.9)';
+    g.strokeText(zTxt, 128, 214);
+    g.fillStyle = '#fde047';
+    g.fillText(zTxt, 128, 214);
+
+    reticleTex.needsUpdate = true;
+  }
+  paintReticle(true);
+
+  function setZoom(next, silent = false) {
+    const clamped = THREE.MathUtils.clamp(Number(next) || 1, MIN_ZOOM, MAX_ZOOM);
+    if (Math.abs(clamped - zoom) < 0.005) return;
+    zoom = clamped;
+    if (zoom > 1.2) lastZoom = zoom;
+    const fov = BASE_SCOPE_FOV / zoom;
+    scopeCam.fov = fov;
+    scopeCam.updateProjectionMatrix();
+    lensMat.uniforms.tanS.value = Math.tan((fov * 0.5) * DEG);
+    paintReticle(false);
+    if (!silent) sfx.toque();
   }
 
   const headPos = new THREE.Vector3();
   const headQuat = new THREE.Quaternion();
   const headScale = new THREE.Vector3();
+  const scopeWorldQuat = new THREE.Quaternion();
+  const calibQuat = new THREE.Quaternion();
+  const calibEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const relQuat = new THREE.Quaternion();
+  const relMat4 = new THREE.Matrix4();
+  const centerRayCam = new THREE.Vector3();
+  const lastScopeRealState = { zoom, centerU: 0.5, centerV: 0.5, enCamara: false };
+  const tmpPos = new THREE.Vector3();
+  const tmpQuat = new THREE.Quaternion();
+  const tmpHandle = new THREE.Vector3();
+  const tmpTip = new THREE.Vector3();
+  const tmpTargetPos = new THREE.Vector3();
+  const tmpClosest = new THREE.Vector3();
+  const tmpAxis = new THREE.Vector3();
+  const tmpSpinQuat = new THREE.Quaternion();
+  const tmpMagnus = new THREE.Vector3();
 
   const getMainCtrl = () =>
     controles.find((c) => c.userData.fuente && !c.userData.fuente.hand && c.userData.fuente.handedness === 'right') ||
     controles.find((c) => c.userData.fuente && !c.userData.fuente.hand);
 
-  const labelPanel = createPanel(0.2, 0.035, () => {});
-  labelPanel.material.depthTest = false;
-  labelPanel.renderOrder = 8;
-  labelPanel.position.set(0, 0.075, 0.02);
+  const getOffCtrl = (mainCtrl) =>
+    controles.find((c) => c !== mainCtrl && c.userData.fuente && !c.userData.fuente.hand) || null;
 
-  let lastLabel = '';
-  let toast = null;
-  let toastUntil = 0;
+  // Compact, transient hand pill: only shows briefly on weapon switch / events, then fades away cleanly
+  const labelPanel = createPanel(0.22, 0.036, () => {});
+  labelPanel.material.depthWrite = false;
+  labelPanel.material.depthTest = true;
+  labelPanel.renderOrder = 6;
+  labelPanel.position.set(0, 0.118, 0.012);
+  labelPanel.visible = false;
 
-  function syncLabel(ctrl) {
-    const text =
-      toast && performance.now() < toastUntil
-        ? toast
-        : `${WEAPONS[currentWeapon].nombre}${grenadesUnlocked ? ` · granadas ${juego.granadas()}` : ''}${laserOn ? '' : ' · láser no'}`;
-    if (text === lastLabel) return;
-    lastLabel = text;
-    const isToast = Boolean(toast && performance.now() < toastUntil);
-    labelPanel.userData.repintar((ctx, w, h) => {
-      ctx.fillStyle = isToast ? 'rgba(76,196,106,0.92)' : 'rgba(27,26,23,0.82)';
-      ctx.beginPath();
-      ctx.roundRect(2, 2, w - 4, h - 4, 12);
-      ctx.fill();
-      drawText(ctx, text, w / 2, h / 2 + 2, 0.017 * PX_PER_M, isToast ? '#10240f' : '#f2ede3', { peso: 800, max: w - 16 });
-    });
+  let labelText = '';
+  let labelRenderedKey = '';
+  let labelAccent = null;
+  let labelShowUntil = 0;
+  const LABEL_FADE_MS = 450;
+
+  function showHandLabel(msg, { duration = 1800, accent = null, withSfx = false } = {}) {
+    labelText = msg;
+    labelAccent = accent;
+    labelShowUntil = performance.now() + duration;
+    if (withSfx) sfx.meta?.();
+  }
+
+  function syncLabel(ctrl, now, lookingInScope = false) {
+    if (!ctrl || !renderer.xr.isPresenting || lookingInScope || !labelText || now >= labelShowUntil + LABEL_FADE_MS) {
+      labelPanel.visible = false;
+      return;
+    }
+    const alpha = now <= labelShowUntil ? 1 : Math.max(0, 1 - (now - labelShowUntil) / LABEL_FADE_MS);
+    const smoothAlpha = alpha * alpha;
+    if (smoothAlpha <= 0.01) {
+      labelPanel.visible = false;
+      return;
+    }
+    const renderKey = `${labelText}|${labelAccent || ''}`;
+    if (renderKey !== labelRenderedKey) {
+      labelRenderedKey = renderKey;
+      const isUnlock = labelAccent === '#4cc46a';
+      labelPanel.userData.repintar((ctx, w, h) => {
+        ctx.fillStyle = isUnlock ? 'rgba(20, 44, 24, 0.86)' : 'rgba(22, 21, 18, 0.8)';
+        ctx.beginPath();
+        ctx.roundRect(2, 2, w - 4, h - 4, h * 0.44);
+        ctx.fill();
+        ctx.strokeStyle = labelAccent || 'rgba(242, 179, 61, 0.55)';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        drawText(ctx, labelText, w / 2, h / 2 + 1, 0.0145 * PX_PER_M, isUnlock ? '#e8ffe8' : '#f2ede3', { peso: 800, max: w - 18 });
+      });
+    }
+    labelPanel.material.opacity = smoothAlpha;
+    labelPanel.visible = true;
     if (labelPanel.parent !== ctrl) ctrl.add(labelPanel);
   }
 
-  function showToast(msg) {
-    toast = msg;
-    toastUntil = performance.now() + 3500;
-    sfx.meta?.();
-  }
-
   const laserGeo = new THREE.CylinderGeometry(0.0016, 0.0016, 1, 6).rotateX(Math.PI / 2).translate(0, 0, -0.5);
-  const laserMat = new THREE.MeshBasicMaterial({ color: 0xe0483c, transparent: true, opacity: 0.55, depthWrite: false });
+  const laserMat = new THREE.MeshBasicMaterial({ color: 0xe0483c, transparent: true, opacity: 0.55, depthTest: false, depthWrite: false });
   const dotGeo = new THREE.SphereGeometry(0.01, 10, 8);
-  const dotMat = new THREE.MeshBasicMaterial({ color: 0xff6b5c });
+  const dotMat = new THREE.MeshBasicMaterial({ color: 0xff6b5c, depthTest: false, depthWrite: false });
+  const splatDropGeo = new THREE.SphereGeometry(0.022, 6, 5);
+  const splatDropMat = new THREE.MeshBasicMaterial({ color: 0xe62020 });
 
   const forwardOf = (ctrl) => new THREE.Vector3(0, 0, -1).applyQuaternion(ctrl.getWorldQuaternion(new THREE.Quaternion()));
+  const poseNodeOf = (ctrl) => (ctrl.userData.agarre && ctrl.userData.agarre.position.lengthSq() > 0.0001 ? ctrl.userData.agarre : ctrl);
+
+  function clearHeldMesh(ctrl) {
+    const st = getCtrlState(ctrl);
+    if (st.heldMesh) {
+      st.heldMesh.removeFromParent();
+      st.heldMesh = null;
+    }
+    st.throwTracker.holding = false;
+    st.throwTracker.holdKind = null;
+  }
+
+  function spawnTomatoSplash(worldPos, count = 10) {
+    for (let i = 0; i < count; i++) {
+      const m = new THREE.Mesh(splatDropGeo, splatDropMat);
+      m.position.copy(worldPos);
+      escena.add(m);
+      splatParticles.push({
+        m,
+        v: new THREE.Vector3((Math.random() - 0.5) * 3.8, 0.8 + Math.random() * 2.6, (Math.random() - 0.5) * 3.8),
+        life: 0.45 + Math.random() * 0.25
+      });
+    }
+  }
+
+  function getPalmWorldPos(ctrl, offset, out) {
+    const node = poseNodeOf(ctrl);
+    node.updateWorldMatrix(true, false);
+    return out.copy(offset).applyMatrix4(node.matrixWorld);
+  }
+
+  function spawnAirborneTomato(origin, velocity, angularVelocity, source, { batCooldown = 0.06 } = {}) {
+    const mesh = createTomatoMesh(1.04);
+    mesh.position.copy(origin);
+    escena.add(mesh);
+    flyingTomatoes.push({
+      m: mesh,
+      prevPos: origin.clone(),
+      v: velocity,
+      omega: angularVelocity,
+      t: 0,
+      batted: false,
+      batCooldown,
+      fuente: source
+    });
+  }
+
+  function spawnSelfTossTomato(ctrl, fromPos = null) {
+    renderer.xr.getCamera().matrixWorld.decompose(headPos, headQuat, headScale);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(headQuat);
+    fwd.y = 0;
+    if (fwd.lengthSq() < 0.01) fwd.set(0, 0, -1);
+    fwd.normalize();
+    const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
+    const strikeTarget = headPos.clone().addScaledVector(fwd, 0.62).addScaledVector(right, 0.06).add(new THREE.Vector3(0, -0.26, 0));
+
+    let origin = null;
+    const mainCtrl = getMainCtrl();
+    const offCtrl = getOffCtrl(mainCtrl);
+
+    if (fromPos) {
+      origin = fromPos.clone();
+    } else if (offCtrl) {
+      const offPos = getPalmWorldPos(offCtrl, PALM_TOMATO_OFFSET, new THREE.Vector3());
+      const relHead = offPos.clone().sub(headPos);
+      // Launch right out of the off-hand tomato if the hand is raised in front of the player
+      if (relHead.dot(fwd) > 0.14 && offPos.y > headPos.y - 0.72 && relHead.length() < 0.95) {
+        origin = offPos;
+      }
+      getCtrlState(offCtrl).respawnT = 0.34;
+    }
+
+    if (!origin) origin = strikeTarget.clone();
+
+    // Gentle upward toss with a slight horizontal nudge toward the comfortable strike zone
+    const horiz = new THREE.Vector3(strikeTarget.x - origin.x, 0, strikeTarget.z - origin.z);
+    if (horiz.length() > 0.38) horiz.setLength(0.38);
+    const vel = new THREE.Vector3(horiz.x * 1.15 + fwd.x * 0.12, 3.55, horiz.z * 1.15 + fwd.z * 0.12);
+    spawnAirborneTomato(origin, vel, new THREE.Vector3(1.8, 2.2, -1.2), ctrl.userData.fuente, { batCooldown: 0.07 });
+    sfx.agarrar?.();
+  }
+
+  function beginHoldItem(ctrl, kind) {
+    const st = getCtrlState(ctrl);
+    if (st.throwTracker.holding) return false;
+    if (kind === 'grenade' && juego.granadas() <= 0) {
+      sfx.toque();
+      showHandLabel('Sin granadas', { duration: 1300, accent: '#ff4d3d' });
+      return false;
+    }
+    const node = poseNodeOf(ctrl);
+    const mesh = kind === 'grenade' ? createGrenadeMesh(1.05) : createTomatoMesh(1.06);
+    mesh.position.copy(kind === 'grenade' ? PALM_GRENADE_OFFSET : PALM_TOMATO_OFFSET);
+    node.add(mesh);
+    st.heldMesh = mesh;
+    st.throwTracker.beginHold(kind, performance.now() * 0.001);
+    sfx.agarrar?.();
+    vibrar?.(ctrl.userData.fuente, 0.25, 28);
+    return true;
+  }
+
+  function releaseHoldItem(ctrl, expectedKind = null) {
+    const st = getCtrlState(ctrl);
+    if (!st.throwTracker.holding) return false;
+    if (expectedKind && st.throwTracker.holdKind !== expectedKind) return false;
+
+    const kind = st.throwTracker.holdKind;
+    const isBatOffHandToss = kind === 'tomato' && currentWeapon === 'bate';
+    const node = poseNodeOf(ctrl);
+    node.updateWorldMatrix(true, false);
+    const rel = st.throwTracker.computeRelease(
+      performance.now() * 0.001,
+      forwardOf(ctrl),
+      isBatOffHandToss
+        ? { speedBoost: 1.32, minThrowSpeed: 0.72, minLaunchSpeed: 1.4, maxSpeed: 15, allowDrop: true }
+        : { speedBoost: kind === 'grenade' ? 1.55 : 1.75, maxSpeed: kind === 'grenade' ? 14 : 18 }
+    );
+    clearHeldMesh(ctrl);
+    arcPreview.hide();
+
+    if (!juego.puedeTirar()) return false;
+
+    if (kind === 'grenade') {
+      if (!juego.usarGranada()) {
+        sfx.toque();
+        return false;
+      }
+      const mesh = createGrenadeMesh(1.0);
+      mesh.position.copy(rel.origin);
+      escena.add(mesh);
+      flyingGrenades.push({
+        m: mesh,
+        prevPos: rel.origin.clone(),
+        v: rel.velocity,
+        omega: rel.angularVelocity,
+        t: 0,
+        bounces: 0,
+        fuente: ctrl.userData.fuente
+      });
+      sfx.toque();
+      vibrar?.(ctrl.userData.fuente, 0.35 + rel.force01 * 0.5, Math.round(40 + rel.force01 * 55));
+      showHandLabel(`💣 ${juego.granadas()}`, { duration: 1100 });
+      return true;
+    }
+
+    if (kind === 'tomato') {
+      st.respawnT = 0.34;
+      if (isBatOffHandToss && rel.wasQuickTap) {
+        // Quick tap on off-hand trigger pops the tomato straight up from the hand for easy batting
+        spawnSelfTossTomato(ctrl, rel.origin);
+        vibrar?.(ctrl.userData.fuente, 0.22, 25);
+        return true;
+      }
+      spawnAirborneTomato(rel.origin, rel.velocity, rel.angularVelocity, ctrl.userData.fuente, {
+        batCooldown: isBatOffHandToss ? 0.06 : 0.08
+      });
+      sfx.toque();
+      vibrar?.(ctrl.userData.fuente, 0.25 + rel.force01 * 0.5, Math.round(30 + rel.force01 * 55));
+      return true;
+    }
+    return false;
+  }
+
+  function hitTargetsAlongSegment(p0, p1, radius, source, tag = '', onHitSfx = null) {
+    const r2 = radius * radius;
+    const birds = juego.aves?.();
+    if (birds && juego.golpearAve) {
+      for (const b of [...birds]) {
+        if (b.fase === 'mareado') continue;
+        b.caja.getWorldPosition(tmpTargetPos);
+        const { distSq } = closestPointOnSegment(tmpTargetPos, p0, p1, tmpClosest);
+        if (distSq <= r2) {
+          onHitSfx?.();
+          juego.golpearAve(b, source, tmpTargetPos.clone(), tag);
+          return true;
+        }
+      }
+      return false;
+    }
+    // Fallback for Camera XR targets
+    const rCam2 = (radius + 0.15) * (radius + 0.15);
+    const objs = session.objetos(juego.objetivo);
+    for (const item of objs) {
+      item.obj.getWorldPosition(tmpTargetPos);
+      const { distSq } = closestPointOnSegment(tmpTargetPos, p0, p1, tmpClosest);
+      if (distSq <= rCam2) {
+        onHitSfx?.();
+        session.tocar(item.id, source, tmpTargetPos.clone());
+        return true;
+      }
+    }
+    return false;
+  }
 
   session.alApretar = (ctrl) => {
-    if (!juego.puedeTirar() || !ctrl.userData.fuente || ctrl.userData.fuente.hand || ctrl !== getMainCtrl()) return false;
+    if (!juego.puedeTirar() || !ctrl.userData.fuente || ctrl.userData.fuente.hand) return false;
+    const isMain = ctrl === getMainCtrl();
+
+    // Tomates: hold trigger to grab tomato, release to throw with real 6DoF physics!
+    if (currentWeapon === 'tomates') {
+      beginHoldItem(ctrl, 'tomato');
+      return true;
+    }
+
+    // Bate: off-hand holds & tosses its visible tomato with 6DoF physics (or tap to pop up);
+    // dominant bat-hand trigger gives a quick one-handed self-toss into the strike zone!
+    if (currentWeapon === 'bate') {
+      if (!isMain) {
+        beginHoldItem(ctrl, 'tomato');
+        return true;
+      }
+      spawnSelfTossTomato(ctrl);
+      return true;
+    }
+
+    if (!isMain) return false;
+
+    const st = getCtrlState(ctrl);
+    st.recoilT = 0.1;
+    st.flashT = 0.055;
+
     if (currentWeapon === 'escopeta') {
       const origin = ctrl.getWorldPosition(new THREE.Vector3());
       const dir = forwardOf(ctrl);
@@ -238,83 +650,203 @@ export function createWeaponSystem(session, { sfx, juego }) {
       ctrl.userData.proximo = 0;
       return true;
     }
+    // Pistola (starter): let default precise raycast handle hit while showing recoil + flash!
     return false;
   };
 
   session.alSoltar = (ctrl) => {
     ctrl.userData.rafaga = false;
+    releaseHoldItem(ctrl, 'tomato');
   };
 
+  // Real 6DoF physical throw for Grenades (hold Grip -> swing -> release Grip!)
   session.alAgarrar = (ctrl) => {
-    if (!grenadesUnlocked || !juego.puedeTirar() || !ctrl.userData.fuente || ctrl.userData.fuente.hand) return;
-    if (!juego.usarGranada()) {
-      sfx.toque();
+    if (!juego.puedeTirar() || !ctrl.userData.fuente || ctrl.userData.fuente.hand) return;
+    const isTomatoHand = currentWeapon === 'tomates' || (currentWeapon === 'bate' && ctrl !== getMainCtrl());
+    if (isTomatoHand && juego.granadas() <= 0) {
+      beginHoldItem(ctrl, 'tomato');
       return;
     }
-    const mesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.035, 12, 10),
-      new THREE.MeshLambertMaterial({ color: 0x5b8a4a })
-    );
-    mesh.position.copy(ctrl.getWorldPosition(new THREE.Vector3()));
-    escena.add(mesh);
-    flyingGrenades.push({
-      m: mesh,
-      v: forwardOf(ctrl).multiplyScalar(7).add(new THREE.Vector3(0, 2, 0)),
-      t: 0,
-      fuente: ctrl.userData.fuente
-    });
-    sfx.toque();
-    lastLabel = '';
+    if (!grenadesUnlocked) return;
+    beginHoldItem(ctrl, 'grenade');
+  };
+
+  session.alSoltarAgarre = (ctrl) => {
+    const st = getCtrlState(ctrl);
+    if (st.throwTracker.holding) {
+      releaseHoldItem(ctrl, st.throwTracker.holdKind);
+    }
   };
 
   function cycleWeapon() {
     const list = unlockedWeapons(juego.total());
     currentWeapon = list[(list.indexOf(currentWeapon) + 1) % list.length];
-    for (const c of controles) c.userData.rafaga = false;
-    lastLabel = '';
+    for (const c of controles) {
+      c.userData.rafaga = false;
+      clearHeldMesh(c);
+      getCtrlState(c).respawnT = 0;
+    }
+    arcPreview.hide();
+    const wInfo = WEAPONS[currentWeapon] || WEAPONS.pistola;
+    showHandLabel(wInfo.switchLabel || wInfo.nombre, {
+      duration: 1900,
+      accent: `#${wInfo.color.toString(16).padStart(6, '0')}`
+    });
     sfx.toque();
   }
 
   function cada(dt = 0.016) {
     const now = performance.now();
+    const nowSec = now * 0.001;
     const total = juego.total();
     for (const w of unlockedWeapons(total)) {
       if (!knownWeapons.includes(w)) {
         knownWeapons.push(w);
-        showToast(`¡Nueva: ${WEAPONS[w].nombre}! Botón B`);
+        showHandLabel(`¡Nueva: ${WEAPONS[w].nombre}! (B)`, { duration: 2600, accent: '#4cc46a', withSfx: true });
       }
     }
     if (!grenadesUnlocked && total >= GRENADE_UNLOCK_AT) {
       grenadesUnlocked = true;
-      showToast('¡Granadas! Botón de agarre');
+      showHandLabel('¡💣 Granadas listas!', { duration: 2200, accent: '#4cc46a', withSfx: true });
     }
+
+    const mainCtrl = getMainCtrl();
+    const mainSrc = mainCtrl?.userData.fuente;
+    const floorY = juego.piso();
+    let anyArcShown = false;
+    let mainLookingInScope = false;
 
     for (const ctrl of controles) {
       const src = ctrl.userData.fuente;
       const isCtrl = Boolean(src && !src.hand);
-      if (isCtrl && (!ctrl.userData.arma || ctrl.userData.tipoArma !== currentWeapon)) {
-        if (ctrl.userData.arma) ctrl.remove(ctrl.userData.arma);
-        ctrl.userData.arma = buildWeaponMesh(currentWeapon);
-        ctrl.userData.tipoArma = currentWeapon;
-        ctrl.add(ctrl.userData.arma);
+      const isMain = ctrl === mainCtrl;
+      const st = getCtrlState(ctrl);
+
+      // Attach weapon mesh to gripSpace for Bat/Tomatoes (including visible tomato in off-hand for Bat!),
+      // or targetRaySpace for guns
+      const desiredHost = currentWeapon === 'bate' || currentWeapon === 'tomates' ? poseNodeOf(ctrl) : ctrl;
+      const wantMesh = isCtrl && (isMain || currentWeapon === 'tomates' || currentWeapon === 'bate');
+      const meshKey = `${currentWeapon}:${isMain ? 'm' : 's'}`;
+
+      if (wantMesh && (!ctrl.userData.arma || ctrl.userData.tipoArma !== meshKey)) {
+        if (ctrl.userData.arma) {
+          if (scopeRig.parent && (scopeRig.parent === ctrl.userData.arma || scopeRig.parent.parent === ctrl.userData.arma)) {
+            scopeRig.removeFromParent();
+          }
+          ctrl.userData.arma.removeFromParent();
+          disposeTree(ctrl.userData.arma);
+        }
+        ctrl.userData.arma = buildWeaponMesh(currentWeapon, { offHand: !isMain });
+        ctrl.userData.tipoArma = meshKey;
+        desiredHost.add(ctrl.userData.arma);
+      } else if (wantMesh && ctrl.userData.arma && ctrl.userData.arma.parent !== desiredHost) {
+        // Reparent once WebXR gripSpace receives its initial pose
+        desiredHost.add(ctrl.userData.arma);
       }
-      if (ctrl.userData.arma) ctrl.userData.arma.visible = isCtrl;
+
+      if (st.respawnT > 0) st.respawnT = Math.max(0, st.respawnT - dt);
+
+      if (ctrl.userData.arma) {
+        const readyTomato = ctrl.userData.arma.userData.readyTomato;
+        const hiddenForRespawn = Boolean(readyTomato && st.respawnT > 0.16);
+        ctrl.userData.arma.visible = wantMesh && !st.throwTracker.holding && !hiddenForRespawn;
+
+        if (readyTomato && ctrl.userData.arma.visible) {
+          const baseScale = ctrl.userData.arma.userData.baseScale || 1;
+          const pop = st.respawnT > 0 ? 1 - st.respawnT / 0.16 : 1;
+          const smoothPop = 0.25 + 0.75 * (1 - (1 - pop) * (1 - pop));
+          readyTomato.scale.setScalar(baseScale * smoothPop);
+          readyTomato.position.y = (ctrl.userData.arma.userData.baseY ?? PALM_TOMATO_OFFSET.y) + Math.sin(nowSec * 3.6) * 0.004;
+          readyTomato.rotation.y += dt * 0.9;
+        }
+
+        if (st.recoilT > 0) {
+          st.recoilT = Math.max(0, st.recoilT - dt);
+          ctrl.userData.arma.position.z = (st.recoilT / 0.1) * 0.032;
+        } else {
+          ctrl.userData.arma.position.z = 0;
+        }
+        if (ctrl.userData.arma.userData.flash) {
+          st.flashT = Math.max(0, st.flashT - dt);
+          ctrl.userData.arma.userData.flash.visible = st.flashT > 0;
+        }
+      }
+
+      // Sample 6DoF motion at the palm item position for accurate physical throwing/tossing
+      if (isCtrl) {
+        const node = poseNodeOf(ctrl);
+        node.updateWorldMatrix(true, false);
+        const sampleOffset = st.throwTracker.holdKind === 'grenade' ? PALM_GRENADE_OFFSET : PALM_TOMATO_OFFSET;
+        tmpPos.copy(sampleOffset).applyMatrix4(node.matrixWorld);
+        node.getWorldQuaternion(tmpQuat);
+        st.throwTracker.sample(tmpPos, tmpQuat, nowSec);
+
+        if (st.throwTracker.holding && st.heldMesh) {
+          st.heldMesh.scale.setScalar(1 + st.throwTracker.liveForce01 * 0.14);
+          if (st.throwTracker.liveForce01 > 0.35 && now - st.lastWindupHapticMs > 55) {
+            st.lastWindupHapticMs = now;
+            vibrar?.(src, 0.1 + st.throwTracker.liveForce01 * 0.2, 22);
+          }
+          // Show subtle parabolic arc preview for throwing weapons/grenades (skip during bat off-hand toss to stay clean)
+          if (!(currentWeapon === 'bate' && st.throwTracker.holdKind === 'tomato')) {
+            const previewDir = forwardOf(ctrl);
+            previewDir.y += 0.22;
+            previewDir.normalize();
+            const previewVel = previewDir.multiplyScalar(Math.max(6.2, st.throwTracker.liveSpeed * 1.5));
+            arcPreview.show(tmpPos, previewVel, floorY ?? 0);
+            anyArcShown = true;
+          }
+        }
+      } else {
+        clearHeldMesh(ctrl);
+      }
+
+      // Sample baseball bat handle & tip markers in world space
+      if (isCtrl && isMain && currentWeapon === 'bate' && ctrl.userData.arma?.userData?.handleMarker && juego.puedeTirar()) {
+        ctrl.userData.arma.updateWorldMatrix(true, true);
+        ctrl.userData.arma.userData.handleMarker.getWorldPosition(tmpHandle);
+        ctrl.userData.arma.userData.tipMarker.getWorldPosition(tmpTip);
+        st.batTracker.sample(tmpHandle, tmpTip, nowSec);
+
+        if (st.batTracker.liveTipSpeed > 5.4 && now - st.batTracker.lastWhooshMs > 300) {
+          st.batTracker.lastWhooshMs = now;
+          sfx.bateAire?.();
+        }
+      } else {
+        st.batTracker.reset();
+      }
 
       if (!ctrl.userData.laser) {
         ctrl.userData.laser = new THREE.Mesh(laserGeo, laserMat);
+        ctrl.userData.laser.renderOrder = 30;
         ctrl.add(ctrl.userData.laser);
         ctrl.userData.puntoLaser = new THREE.Mesh(dotGeo, dotMat);
+        ctrl.userData.puntoLaser.renderOrder = 31;
         escena.add(ctrl.userData.puntoLaser);
       }
 
-      const showLaser = isCtrl && laserOn && renderer.xr.isPresenting;
+      const aim = session.apuntar(ctrl);
+      const hoveringBtn = Boolean(aim && aim.esBoton);
+      const inMenuOrPause = !juego.puedeTirar();
+      const isMeleeOrThrow = currentWeapon === 'tomates' || currentWeapon === 'bate';
+      // Al acercar la mira al ojo (< 30cm), ocultamos el láser para no ensuciar el lente óptico
+      let lookingInScope = false;
+      if (isCtrl && isMain && !inMenuOrPause && !isMeleeOrThrow && renderer.xr.isPresenting) {
+        renderer.xr.getCamera().matrixWorld.decompose(headPos, headQuat, headScale);
+        ctrl.getWorldPosition(tmpPos);
+        lookingInScope = tmpPos.distanceTo(headPos) < 0.32;
+        mainLookingInScope = lookingInScope;
+      }
+      const showLaser =
+        isCtrl &&
+        renderer.xr.isPresenting &&
+        (inMenuOrPause || hoveringBtn || (laserOn && !isMeleeOrThrow && !lookingInScope));
       ctrl.userData.laser.visible = showLaser;
-      ctrl.userData.linea.material.opacity = showLaser ? 0 : 0.8;
+      ctrl.userData.linea.material.opacity = showLaser ? 0 : (isMeleeOrThrow || lookingInScope) && !hoveringBtn ? 0 : 0.8;
 
       if (showLaser) {
-        const aim = session.apuntar(ctrl);
         const orig = ctrl.getWorldPosition(new THREE.Vector3());
-        const dist = aim ? aim.punto.distanceTo(orig) : 12;
+        const dist = aim ? aim.punto.distanceTo(orig) : inMenuOrPause ? 1.8 : 12;
         ctrl.userData.laser.scale.set(1, 1, dist);
         ctrl.userData.puntoLaser.visible = Boolean(aim);
         if (aim) ctrl.userData.puntoLaser.position.copy(aim.punto);
@@ -324,33 +856,164 @@ export function createWeaponSystem(session, { sfx, juego }) {
 
       if (ctrl.userData.rafaga && juego.puedeTirar() && now >= ctrl.userData.proximo) {
         ctrl.userData.proximo = now + AUTO_INTERVAL * 1000;
-        const aim = session.apuntar(ctrl);
+        st.recoilT = 0.08;
+        st.flashT = 0.04;
         sfx.disparo();
         if (aim && juego.objetivo(aim.id)) session.tocar(aim.id, src, aim.punto);
         else session.alGatilloLibre?.(src);
       }
     }
 
-    const floorY = juego.piso();
+    if (!anyArcShown) arcPreview.hide();
+
+    // Update flying physics grenades (gravity + floor bounce + detonation)
     for (let i = flyingGrenades.length - 1; i >= 0; i--) {
       const gr = flyingGrenades[i];
       gr.t += dt;
-      gr.v.y -= 9.8 * dt;
+      gr.prevPos.copy(gr.m.position);
+      gr.v.y -= 9.81 * dt;
       gr.m.position.addScaledVector(gr.v, dt);
-      gr.m.rotation.x += dt * 8;
-      if (gr.t > 1.2 || (floorY !== null && gr.m.position.y < floorY + 0.04)) {
+      gr.m.rotation.x += (gr.omega?.x || 7) * dt;
+      gr.m.rotation.y += (gr.omega?.y || 3) * dt;
+
+      const hitFloor = floorY !== null && gr.m.position.y < floorY + 0.045;
+      const hitBirdDirect = hitTargetsAlongSegment(gr.prevPos, gr.m.position, 0.28, gr.fuente);
+      if (hitFloor && gr.bounces === 0 && gr.v.y < -1.8) {
+        gr.m.position.y = floorY + 0.045;
+        gr.v.y = -gr.v.y * 0.34;
+        gr.v.x *= 0.6;
+        gr.v.z *= 0.6;
+        gr.bounces = 1;
+        sfx.toque();
+        continue;
+      }
+      if (hitBirdDirect || gr.t > 1.35 || (hitFloor && gr.bounces >= 1)) {
         juego.explotar(gr.m.position.clone(), gr.fuente);
-        escena.remove(gr.m);
-        gr.m.geometry.dispose();
-        gr.m.material.dispose();
+        gr.m.removeFromParent();
         flyingGrenades.splice(i, 1);
       }
     }
 
-    const mainCtrl = getMainCtrl();
-    const mainSrc = mainCtrl?.userData.fuente;
-    if (mainCtrl) syncLabel(mainCtrl);
-    labelPanel.visible = Boolean(mainCtrl && renderer.xr.isPresenting);
+    // Update flying physics tomatoes: gravity + subtle air drag + real Magnus spin lift + true 3D bat collision!
+    const mainSt = mainCtrl ? getCtrlState(mainCtrl) : null;
+    const batActive = Boolean(
+      mainCtrl &&
+        mainSrc &&
+        !mainSrc.hand &&
+        currentWeapon === 'bate' &&
+        mainSt?.batTracker?.hasPrev &&
+        juego.puedeTirar()
+    );
+
+    for (let i = flyingTomatoes.length - 1; i >= 0; i--) {
+      const tm = flyingTomatoes[i];
+      tm.t += dt;
+      if (tm.batCooldown > 0) tm.batCooldown = Math.max(0, tm.batCooldown - dt);
+      tm.prevPos.copy(tm.m.position);
+
+      const speed = tm.v.length();
+      // Subtle aerodynamic drag + Magnus lift/curve from real spin (backspin carries, topspin dips, sidespin curves)
+      if (speed > 0.05) {
+        const dragFactor = Math.min(0.45, 0.018 * speed * dt);
+        tm.v.multiplyScalar(1 - dragFactor);
+        if (tm.omega && tm.omega.lengthSq() > 0.25) {
+          tmpMagnus.crossVectors(tm.omega, tm.v).multiplyScalar(0.0022 * dt);
+          tm.v.add(tmpMagnus);
+          tm.omega.multiplyScalar(Math.max(0, 1 - 0.18 * dt));
+        }
+      }
+      tm.v.y -= 9.81 * dt;
+      tm.m.position.addScaledVector(tm.v, dt);
+
+      // Integrate visual spin around true world-space angular velocity vector
+      const omegaLen = tm.omega ? tm.omega.length() : 0;
+      if (omegaLen > 0.01) {
+        tmpAxis.copy(tm.omega).divideScalar(omegaLen);
+        tmpSpinQuat.setFromAxisAngle(tmpAxis, omegaLen * dt);
+        tm.m.quaternion.premultiply(tmpSpinQuat);
+      }
+
+      // Swept rigid-body bat-tomato collision (works from gentle bunts/juggles up to crushing swings!)
+      if (batActive && tm.batCooldown <= 0) {
+        const hit = mainSt.batTracker.testSweptCollision(tm.prevPos, tm.m.position, TOMATO_RADIUS, {
+          extraPad: 0.024,
+          subSteps: 10
+        });
+        if (hit) {
+          const res = resolveBatBallCollision(tm.v, tm.omega, hit, TOMATO_RADIUS);
+          if (res) {
+            const minSep = hit.barrelRadius + TOMATO_RADIUS + 0.004;
+            const sep = Math.max(minSep, hit.ballPoint.distanceTo(hit.batPoint));
+            const impactPos = hit.batPoint.clone().addScaledVector(res.normal, sep);
+            const remDt = Math.max(0, (1 - hit.frac) * dt);
+
+            tm.prevPos.copy(impactPos);
+            tm.m.position.copy(impactPos).addScaledVector(res.velocity, remDt);
+            tm.v.copy(res.velocity);
+            tm.omega.copy(res.angularVelocity);
+            tm.batted = true;
+            tm.batCooldown = 0.14;
+            tm.t = 0;
+            tm.fuente = mainSrc;
+
+            sfx.bateGolpe?.(res.sweetSpot, res.impact01);
+            vibrar?.(mainSrc, 0.14 + res.impact01 * 0.82, Math.round(22 + res.impact01 * 88));
+          }
+        }
+      }
+
+      const hit = hitTargetsAlongSegment(
+        tm.prevPos,
+        tm.m.position,
+        tm.batted ? 0.34 : 0.28,
+        tm.fuente,
+        tm.batted ? '⚾🍅 ¡BATEADO!' : '🍅 ¡SPLAT!',
+        () => {
+          sfx.tomateSplat?.();
+          spawnTomatoSplash(tm.m.position, 12);
+        }
+      );
+      const hitFloor = floorY !== null && tm.m.position.y < floorY + TOMATO_RADIUS;
+      if (hit || hitFloor || tm.t > 5.0) {
+        if (hitFloor && !hit) {
+          sfx.tomateSplat?.();
+          spawnTomatoSplash(tm.m.position, 7);
+        }
+        tm.m.removeFromParent();
+        flyingTomatoes.splice(i, 1);
+      }
+    }
+
+    // Direct swept bat hits against pigeons in reach
+    if (batActive) {
+      const birds = juego.aves?.() || [];
+      for (const b of [...birds]) {
+        if (b.fase === 'mareado') continue;
+        b.caja.getWorldPosition(tmpTargetPos);
+        const hit = mainSt.batTracker.testSweptCollision(tmpTargetPos, tmpTargetPos, 0.22, { extraPad: 0.06, subSteps: 6 });
+        if (hit && hit.batSpeed >= 1.5) {
+          const sweet = hit.sweetSpot && hit.batSpeed >= 4.2;
+          const impact01 = THREE.MathUtils.clamp((hit.batSpeed - 1.3) / 9, 0.25, 1);
+          sfx.bateGolpe?.(sweet, impact01);
+          vibrar?.(mainSrc, 0.32 + impact01 * 0.62, Math.round(40 + impact01 * 65));
+          juego.golpearAve?.(b, mainSrc, tmpTargetPos.clone(), sweet ? '⚾ ¡JONRÓN!' : '⚾ ¡Bate!');
+        }
+      }
+    }
+
+    // Update tomato splat droplets
+    for (let i = splatParticles.length - 1; i >= 0; i--) {
+      const p = splatParticles[i];
+      p.life -= dt;
+      p.v.y -= 9.81 * dt;
+      p.m.position.addScaledVector(p.v, dt);
+      if (p.life <= 0) {
+        p.m.removeFromParent();
+        splatParticles.splice(i, 1);
+      }
+    }
+
+    syncLabel(mainCtrl, now, mainLookingInScope);
 
     for (const ctrl of controles) {
       const src = ctrl.userData.fuente;
@@ -361,7 +1024,7 @@ export function createWeaponSystem(session, { sfx, juego }) {
           laserOn = !laserOn;
           juego.guardarLaser?.(laserOn);
           sfx.toque();
-          lastLabel = '';
+          showHandLabel(laserOn ? 'Láser: sí' : 'Láser: no', { duration: 1100 });
         }
         btnYLatch = btn5;
       } else {
@@ -370,76 +1033,157 @@ export function createWeaponSystem(session, { sfx, juego }) {
       }
     }
 
-    if (mainSrc?.gamepad) {
+    const isGun = currentWeapon !== 'tomates' && currentWeapon !== 'bate';
+    // Stick analógico derecho ↑↓: zoom continuo y suave de ×1 a ×12 (con click háptico al pasar enteros)
+    if (mainSrc?.gamepad && isGun) {
       const ay = mainSrc.gamepad.axes.length >= 4 ? mainSrc.gamepad.axes[3] : 0;
-      if (stickLatch === 0 && Math.abs(ay) > 0.6) {
-        stickLatch = Math.sign(ay);
-        const idx = ZOOM_LEVELS.indexOf(zoom);
-        setZoom(ZOOM_LEVELS[Math.max(0, Math.min(ZOOM_LEVELS.length - 1, idx - stickLatch))]);
-      } else if (Math.abs(ay) < 0.3) {
-        stickLatch = 0;
+      if (Math.abs(ay) > 0.14) {
+        const nextZ = THREE.MathUtils.clamp(zoom * Math.exp(-ay * 1.45 * dt), MIN_ZOOM, MAX_ZOOM);
+        setZoom(nextZ, true);
+        const intMilestone = Math.round(zoom);
+        if (intMilestone !== lastZoomTick) {
+          lastZoomTick = intMilestone;
+          vibrar?.(mainSrc, 0.18, 16);
+        }
       }
       const btn4 = Boolean(mainSrc.gamepad.buttons[4]?.pressed);
-      if (btn4 && !btnALatch) setZoom(zoom > 1 ? 1 : lastZoom);
+      if (btn4 && !btnALatch) {
+        setZoom(zoom > 1.25 ? 1.0 : Math.max(3.0, lastZoom), false);
+        lastZoomTick = Math.round(zoom);
+      }
       btnALatch = btn4;
     }
 
-    const scopeActive = zoom > 1 && Boolean(mainCtrl) && renderer.xr.isPresenting;
-    scopeGroup.visible = scopeActive;
-    if (!scopeActive) return;
+    // Montar y renderizar la mira óptica directamente sobre el arma principal (estilo Ventana Roja)
+    const scopeHost = mainCtrl?.userData?.arma?.userData?.scopeAnchor;
+    const scopeActive = Boolean(juego.puedeTirar() && isGun && scopeHost && mainCtrl?.userData?.arma?.visible && renderer.xr.isPresenting);
+    scopeRig.visible = scopeActive;
+    if (scopeActive && scopeRig.parent !== scopeHost) {
+      scopeHost.add(scopeRig);
+    } else if (!scopeActive && scopeRig.parent) {
+      scopeRig.removeFromParent();
+    }
 
-    renderer.xr.getCamera().matrixWorld.decompose(headPos, headQuat, headScale);
-    const aim = session.apuntar(mainCtrl);
-    const cPos = mainCtrl.getWorldPosition(new THREE.Vector3());
-    const cDir = forwardOf(mainCtrl);
-    const targetDir = (aim ? aim.punto : cPos.clone().addScaledVector(cDir, 15)).clone().sub(headPos).normalize();
+    if (!scopeActive) {
+      lastScopeRealState.enCamara = false;
+      lastScopeRealState.zoom = 1;
+      return;
+    }
 
-    scopeGroup.position.copy(headPos).addScaledVector(targetDir, SCOPE_DIST);
-    scopeGroup.lookAt(headPos);
+    // Actualizar proyección de la cámara real en el lente óptico (para palomas de verdad lejanas!)
+    const useRealVideo = Boolean(realCamCfg && vidTex && realCamCfg.activa?.());
+    lensMat.uniforms.useVid.value = useRealVideo ? 1 : 0;
+    if (useRealVideo) {
+      renderer.xr.getCamera().matrixWorld.decompose(headPos, headQuat, headScale);
+      scopeCam.updateWorldMatrix(true, false);
+      scopeCam.getWorldQuaternion(scopeWorldQuat);
 
-    const halfAngle = Math.atan(SCOPE_RADIUS / SCOPE_DIST) / zoom;
-    scopeCam.position.copy(headPos);
-    scopeCam.up.set(0, 1, 0);
-    scopeCam.lookAt(headPos.clone().add(targetDir));
-    scopeCam.fov = (2 * halfAngle) / DEG;
-    scopeCam.updateProjectionMatrix();
+      const cal = realCamCfg.cal || { fov: 72, yaw: 0, pitch: 0 };
+      const vid = realCamCfg.video;
+      const asp = vid && vid.videoHeight ? vid.videoWidth / vid.videoHeight : 4 / 3;
+      const tanX = Math.tan(((cal.fov || 72) * 0.5) * DEG);
+      const tanY = tanX / asp;
+      lensMat.uniforms.tanCam.value.set(tanX, tanY);
 
-    scopeGroup.visible = false;
-    for (const c of controles) if (c.userData.arma) c.userData.arma.visible = false;
+      calibEuler.set((cal.pitch || 0) * DEG, (cal.yaw || 0) * DEG, 0, 'YXZ');
+      calibQuat.setFromEuler(calibEuler);
+      // Transforma rayos locales del scope al espacio de la cámara real calibrada
+      relQuat.copy(headQuat).multiply(calibQuat).invert().multiply(scopeWorldQuat);
+      relMat4.makeRotationFromQuaternion(relQuat);
+      lensMat.uniforms.M.value.setFromMatrix4(relMat4);
+
+      // Calcular centro UV en la cámara real hacia donde apunta la mira (para recorte IA con zoom)
+      centerRayCam.set(0, 0, -1).applyQuaternion(relQuat);
+      if (centerRayCam.z < -0.05) {
+        const px = centerRayCam.x / -centerRayCam.z;
+        const py = centerRayCam.y / -centerRayCam.z;
+        const cu = 0.5 + (px / tanX) * 0.5;
+        const cv = 0.5 - (py / tanY) * 0.5;
+        const inside = cu > 0.04 && cu < 0.96 && cv > 0.04 && cv < 0.96;
+        lastScopeRealState.zoom = zoom;
+        lastScopeRealState.centerU = THREE.MathUtils.clamp(cu, 0.05, 0.95);
+        lastScopeRealState.centerV = THREE.MathUtils.clamp(cv, 0.05, 0.95);
+        lastScopeRealState.enCamara = inside;
+      } else {
+        lastScopeRealState.enCamara = false;
+      }
+    } else {
+      lastScopeRealState.enCamara = false;
+      lastScopeRealState.zoom = zoom;
+    }
+
+    // Renderizar la capa 3D virtual (aros IA, palomas virtuales, explosiones) a scopeRT
+    scopeCam.updateMatrixWorld(true);
+    lensMesh.visible = false;
+    reticleMesh.visible = false;
+    const mainArma = mainCtrl?.userData?.arma;
+    const prevArmaVis = mainArma ? mainArma.visible : false;
+    if (mainArma) mainArma.visible = false;
+    const prevLabelVis = labelPanel.visible;
+    labelPanel.visible = false;
+    const savedCtrlVis = controles.map((c) => {
+      const s = {
+        c,
+        laser: c.userData.laser?.visible ?? false,
+        puntoLaser: c.userData.puntoLaser?.visible ?? false,
+        linea: c.userData.linea?.visible ?? false,
+        punto: c.userData.punto?.visible ?? false
+      };
+      if (c.userData.laser) c.userData.laser.visible = false;
+      if (c.userData.puntoLaser) c.userData.puntoLaser.visible = false;
+      if (c.userData.linea) c.userData.linea.visible = false;
+      if (c.userData.punto) c.userData.punto.visible = false;
+      return s;
+    });
     const prevXR = renderer.xr.enabled;
     const prevRT = renderer.getRenderTarget();
     const prevCol = renderer.getClearColor(new THREE.Color());
     const prevAlpha = renderer.getClearAlpha();
     renderer.xr.enabled = false;
     renderer.setRenderTarget(scopeRT);
-    renderer.setClearColor(0, 0);
+    renderer.setClearColor(useRealVideo ? 0x000000 : 0x12151c, useRealVideo ? 0 : 1);
     renderer.clear();
     renderer.render(escena, scopeCam);
     renderer.xr.enabled = prevXR;
     renderer.setRenderTarget(prevRT);
     renderer.setClearColor(prevCol, prevAlpha);
-    scopeGroup.visible = true;
-    for (const c of controles) if (c.userData.arma) c.userData.arma.visible = Boolean(c.userData.fuente && !c.userData.fuente.hand);
+    for (const s of savedCtrlVis) {
+      if (s.c.userData.laser) s.c.userData.laser.visible = s.laser;
+      if (s.c.userData.puntoLaser) s.c.userData.puntoLaser.visible = s.puntoLaser;
+      if (s.c.userData.linea) s.c.userData.linea.visible = s.linea;
+      if (s.c.userData.punto) s.c.userData.punto.visible = s.punto;
+    }
+    if (mainArma) mainArma.visible = prevArmaVis;
+    labelPanel.visible = prevLabelVis;
+    lensMesh.visible = true;
+    reticleMesh.visible = true;
   }
 
   return {
     cada,
     zoom: setZoom,
     cambiarArma: cycleWeapon,
+    miraReal: () => lastScopeRealState,
     estado: () => ({ zoom, tipo: currentWeapon, laser: laserOn, conGranadas: grenadesUnlocked, desbloqueadas: unlockedWeapons(juego.total()) }),
     cerrar() {
-      escena.remove(scopeGroup);
+      scopeRig.removeFromParent();
       scopeRT.dispose();
+      reticleTex.dispose();
+      vidTex?.dispose();
+      arcPreview.dispose();
       for (const c of controles) {
+        clearHeldMesh(c);
         if (c.userData.puntoLaser) escena.remove(c.userData.puntoLaser);
-        if (c.userData.arma) c.remove(c.userData.arma);
+        if (c.userData.arma) c.userData.arma.removeFromParent();
         if (c.userData.laser) c.remove(c.userData.laser);
         c.userData.arma = c.userData.laser = c.userData.puntoLaser = null;
         c.userData.linea.material.opacity = 0.8;
       }
       labelPanel.removeFromParent();
-      for (const gr of flyingGrenades) escena.remove(gr.m);
-      session.alApretar = session.alSoltar = session.alAgarrar = null;
+      for (const gr of flyingGrenades) gr.m.removeFromParent();
+      for (const tm of flyingTomatoes) tm.m.removeFromParent();
+      for (const p of splatParticles) p.m.removeFromParent();
+      session.alApretar = session.alSoltar = session.alAgarrar = session.alSoltarAgarre = null;
     }
   };
 }

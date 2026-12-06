@@ -1,25 +1,39 @@
 import * as THREE from 'three';
 import { disposeTree } from './ui3d.js';
 
-export async function detectXRMode() {
+export async function detectXRCapabilities() {
   try {
-    if (!navigator.xr) return null;
+    if (!navigator.xr) return { ar: false, vr: false };
     const check = (mode) =>
       Promise.race([
         navigator.xr.isSessionSupported(mode),
         new Promise((resolve) => setTimeout(() => resolve(false), 3000))
       ]);
-    if (await check('immersive-ar')) return 'immersive-ar';
-    if (await check('immersive-vr')) return 'immersive-vr';
-  } catch {}
+    const [ar, vr] = await Promise.all([check('immersive-ar'), check('immersive-vr')]);
+    return { ar: Boolean(ar), vr: Boolean(vr) };
+  } catch {
+    return { ar: false, vr: false };
+  }
+}
+
+export async function detectXRMode() {
+  const caps = await detectXRCapabilities();
+  if (caps.ar) return 'immersive-ar';
+  if (caps.vr) return 'immersive-vr';
   return null;
 }
 
-export function createXRSession({ modo, tipo, extras = [], espacio = 'local', alSalir }) {
+export function createXRSession({ modo, tipo, extras = [], espacio = 'local', sinGrilla = false, alSalir }) {
+  const optFeatures = [
+    'hand-tracking',
+    ...(espacio === 'local' ? [] : [espacio]),
+    ...(tipo === 'immersive-ar' ? ['light-estimation'] : []),
+    ...extras
+  ];
   const sessionPromise =
     modo === 'xr'
       ? navigator.xr.requestSession(tipo, {
-          optionalFeatures: ['hand-tracking', ...(espacio === 'local' ? [] : [espacio]), ...extras]
+          optionalFeatures: [...new Set(optFeatures)]
         })
       : null;
 
@@ -32,16 +46,30 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', al
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.setSize(innerWidth, innerHeight);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.06;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   container.append(renderer.domElement);
 
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.01, 50);
+  const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.05, 360);
   camera.position.set(0, 1.75, 0.55);
   camera.lookAt(0, 1.2, -0.5);
 
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x444033, 2.2));
-  const dirLight = new THREE.DirectionalLight(0xffffff, 1.6);
-  dirLight.position.set(0.5, 2, 1);
+  scene.add(new THREE.HemisphereLight(0xdff0ff, 0x6b6052, 1.35));
+  const dirLight = new THREE.DirectionalLight(0xfff4dd, 2.0);
+  dirLight.position.set(10, 18, 12);
+  dirLight.castShadow = true;
+  dirLight.shadow.mapSize.set(1024, 1024);
+  dirLight.shadow.camera.left = -10;
+  dirLight.shadow.camera.right = 10;
+  dirLight.shadow.camera.top = 10;
+  dirLight.shadow.camera.bottom = -10;
+  dirLight.shadow.camera.near = 1;
+  dirLight.shadow.camera.far = 50;
+  dirLight.shadow.bias = -0.0008;
+  dirLight.shadow.normalBias = 0.025;
   scene.add(dirLight);
 
   const world = new THREE.Group();
@@ -85,7 +113,9 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', al
   };
   const pickHit = () => {
     const hits = raycaster.intersectObjects(touchables, false).filter((h) => isVisibleChain(h.object));
-    return hits.length ? hits[0] : null;
+    if (!hits.length) return null;
+    const btnHit = hits.find((h) => h.object.userData.esBoton);
+    return btnHit || hits[0];
   };
 
   function handlePress(source, state) {
@@ -112,10 +142,18 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', al
 
   for (let i = 0; i < 2; i++) {
     const ctrl = renderer.xr.getController(i);
-    const line = new THREE.Line(rayGeo, new THREE.LineBasicMaterial({ color: 0xf2b33d, transparent: true, opacity: 0.8 }));
+    const line = new THREE.Line(
+      rayGeo,
+      new THREE.LineBasicMaterial({ color: 0xf2b33d, transparent: true, opacity: 0.8, depthTest: false, depthWrite: false })
+    );
     line.scale.z = 1.5;
-    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.006, 12, 8), new THREE.MeshBasicMaterial({ color: 0xf2b33d }));
+    line.renderOrder = 30;
+    const dot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.006, 12, 8),
+      new THREE.MeshBasicMaterial({ color: 0xf2b33d, depthTest: false, depthWrite: false })
+    );
     dot.visible = false;
+    dot.renderOrder = 31;
     ctrl.add(line);
     scene.add(dot);
 
@@ -153,6 +191,9 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', al
     });
     ctrl.addEventListener('squeezestart', () => {
       api.alAgarrar?.(ctrl);
+    });
+    ctrl.addEventListener('squeezeend', () => {
+      api.alSoltarAgarre?.(ctrl);
     });
 
     scene.add(ctrl);
@@ -240,7 +281,8 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', al
         }
         raycaster.setFromXRController(ctrl);
         const hit = pickHit();
-        punto.visible = Boolean(hit);
+        const laserDotVisible = Boolean(ctrl.userData.puntoLaser?.visible);
+        punto.visible = Boolean(hit) && !laserDotVisible;
         if (hit) {
           punto.position.copy(hit.point);
           linea.scale.z = hit.distance;
@@ -268,6 +310,7 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', al
   }
 
   let xrSession = null;
+  let xrLightProbe = null;
   let closed = false;
 
   function cleanup() {
@@ -306,10 +349,24 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', al
     },
     sesion: () => xrSession,
     hayPassthrough: () => modo === 'xr' && tipo === 'immersive-ar',
+    luzEstimada: (xrFrame) => {
+      if (!xrLightProbe || !xrFrame?.getLightEstimate) return null;
+      try {
+        return xrFrame.getLightEstimate(xrLightProbe);
+      } catch {
+        return null;
+      }
+    },
     apuntar(ctrl) {
       raycaster.setFromXRController(ctrl);
       const hit = pickHit();
-      return hit ? { punto: hit.point.clone(), id: hit.object.userData.toque.id } : null;
+      return hit
+        ? {
+            punto: hit.point.clone(),
+            id: hit.object.userData.toque.id,
+            esBoton: Boolean(hit.object.userData.esBoton)
+          }
+        : null;
     },
     objetos: (filter = () => true) =>
       touchables
@@ -326,11 +383,12 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', al
     alCerrar: null,
     alApretar: null,
     alSoltar: null,
-    alAgarrar: null
+    alAgarrar: null,
+    alSoltarAgarre: null
   };
 
   if (modo === 'plano') {
-    scene.background = new THREE.Color(0x24221e);
+    if (!sinGrilla) scene.background = new THREE.Color(0x24221e);
     renderer.setAnimationLoop(frameLoop);
     api.listo = Promise.resolve(api);
   } else {
@@ -341,7 +399,15 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', al
         cleanup();
         throw err;
       }
-      if (tipo !== 'immersive-ar') {
+      if (tipo === 'immersive-ar' && typeof xrSession.requestLightProbe === 'function') {
+        xrSession
+          .requestLightProbe()
+          .then((probe) => {
+            if (!closed) xrLightProbe = probe;
+          })
+          .catch(() => {});
+      }
+      if (tipo !== 'immersive-ar' && !sinGrilla) {
         scene.background = new THREE.Color(0x24221e);
         const grid = new THREE.GridHelper(10, 20, 0x5a5448, 0x3d3a34);
         grid.position.y = -1.5;
@@ -357,8 +423,12 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', al
       api.espacio = refSpace;
       renderer.xr.setReferenceSpaceType(refSpace);
       await renderer.xr.setSession(xrSession);
+      if (typeof renderer.xr.setFoveation === 'function') {
+        renderer.xr.setFoveation(1);
+      }
       xrSession.addEventListener('end', () => {
         xrSession = null;
+        xrLightProbe = null;
         cleanup();
       });
       renderer.setAnimationLoop(frameLoop);

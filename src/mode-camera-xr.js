@@ -2,8 +2,9 @@ import * as THREE from 'three';
 import { createEffects, FX_CYCLE } from './birds.js';
 import { createMatch, summarizeMatch } from './rules.js';
 import { createButton, createPanel, drawCardBg, drawHeart, drawText, followPanel, PALETTE, PX_PER_M, snapPanel } from './ui3d.js';
-import { createBirdTracker, createCameraWatchdog } from './vision.js';
+import { AI_DISTANCE_PROFILES, AI_SENSITIVITY_PRESETS, createBirdTracker, createCameraWatchdog } from './vision.js';
 import { createWeaponSystem, GRENADES_PER_ROUND } from './weapons.js';
+import { createLightMonitor, getPalomasAdvice } from './light-advisor.js';
 
 const DEG = Math.PI / 180;
 const DEFAULT_CAL = { fov: 72, yaw: 0, pitch: 0 };
@@ -17,10 +18,14 @@ function uvToWorldDir(u, v, aspect, cal, headQuat) {
   return dir;
 }
 
-export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugador 1', vision, video, ronda = 90, meta = 3, alVentana }) {
+export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugador 1', vision, video, reabrirCamara = null, ronda = 90, meta = 3, alVentana, alActualizarLuz = null }) {
   const { mundo, escena, tocable, quitar, vaciar, cada, vibrar } = session;
   const datos = guardado.datos;
   const cal = { ...DEFAULT_CAL, ...(datos.calib || {}) };
+  const distProfile = AI_DISTANCE_PROFILES[datos.iaPerfil] || AI_DISTANCE_PROFILES.media;
+  const sensPreset = AI_SENSITIVITY_PRESETS[datos.iaSensibilidad] || AI_SENSITIVITY_PRESETS.alta;
+  vision?.configurar?.({ umbral: sensPreset.umbral, minBoxPx: distProfile.minBoxPx, inputWidth: distProfile.inputWidth });
+  let activeVideo = video;
 
   let phase = 'menu';
   let match = null;
@@ -41,6 +46,13 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
       piso: () => null,
       tiro: (a, b) => fx.tiro(a, b),
       explotar: (pos, src) => explodeRealGrenade(pos, src),
+      camaraReal: {
+        get video() {
+          return activeVideo;
+        },
+        cal,
+        activa: () => !watchdog.frenada() && Boolean(activeVideo && activeVideo.readyState >= 2 && activeVideo.videoWidth > 0)
+      },
       laser: datos.laser !== false,
       guardarLaser: (v) => {
         datos.laser = v;
@@ -50,6 +62,8 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
   });
 
   const watchdog = createCameraWatchdog(video);
+  const lightMonitor = createLightMonitor({ intervalMs: 1200, confirmCount: 2 });
+  let lightTip = '';
   const menuGroup = new THREE.Group();
   const hudGroup = new THREE.Group();
   hudGroup.visible = false;
@@ -90,9 +104,9 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
       `Palomas de verdad · ${jugador}`,
       [
         'Mirá hacia donde haya palomas (una ventana o un balcón).',
-        'Paloma: mira verde, apuntale y gatillo. Pajarito: rojo, no.',
+        'Acercá la mira del arma al ojo para ver palomas lejanas.',
         `Espantá ${meta} ${meta === 1 ? 'paloma' : 'palomas'} en ${ronda} segundos.`,
-        'Joystick derecho: mira (×2 a ×8). Stick izquierdo: alinear miras.'
+        'Stick der. ↑↓: zoom suave (×1 a ×12) · A: alternar zoom · Stick izq.: calibrar.'
       ],
       [
         ['¡Empezar!', 'empezar', startMatch],
@@ -183,7 +197,11 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
     );
   }
 
-  const tracker = createBirdTracker({ cerca: 5 * DEG });
+  const tracker = createBirdTracker({
+    cerca: 5 * DEG,
+    minHits: sensPreset.minHits,
+    palomaMin: sensPreset.palomaMin
+  });
   const markers = new Map();
   const cooldowns = [];
   const ringGeo = new THREE.TorusGeometry(1, 0.035, 6, 40);
@@ -327,7 +345,28 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
 
   let calDirty = 0;
   let freezeWarned = false;
-  const startedAt = performance.now();
+  let playKickAttempted = false;
+  let reopenAttempted = false;
+  let reopeningCam = false;
+  let startedAt = performance.now();
+
+  async function tryRecoverCamera() {
+    if (!reabrirCamara || reopeningCam) return false;
+    reopeningCam = true;
+    try {
+      const nextVideo = await reabrirCamara();
+      if (nextVideo) {
+        activeVideo = nextVideo;
+        watchdog.setVideo(nextVideo);
+        watchdog.reset();
+        startedAt = performance.now();
+        return true;
+      }
+    } catch {} finally {
+      reopeningCam = false;
+    }
+    return false;
+  }
 
   cada((now, dt) => {
     followPanel(session, menuGroup, 0.7, menuTilt, dt);
@@ -359,7 +398,20 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
     }
 
     watchdog.revisar(now);
-    if (!freezeWarned && alVentana && (phase === 'menu' || phase === 'jugando') && watchdog.frenada(now) && now - startedAt > 2500) {
+    if (watchdog.frenada(now)) {
+      if (!playKickAttempted && now - startedAt > 1200) {
+        playKickAttempted = true;
+        activeVideo?.play?.().catch(() => {});
+      } else if (!reopenAttempted && reabrirCamara && now - startedAt > 2500) {
+        reopenAttempted = true;
+        tryRecoverCamera();
+      }
+    } else {
+      playKickAttempted = false;
+      reopenAttempted = false;
+    }
+
+    if (!freezeWarned && !reopeningCam && alVentana && (phase === 'menu' || phase === 'jugando') && watchdog.frenada(now) && now - startedAt > 4800) {
       freezeWarned = true;
       phase = 'aviso';
       clearTargets();
@@ -367,11 +419,17 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
         'La cámara se frena en el visor',
         [
           'Adentro del visor el Quest a veces frena la cámara web.',
-          'En la ventana del navegador sí anda siempre:',
-          'tocá "Jugar en la ventana" y dispará con el rayo.'
+          'Podés reintentar la cámara acá o pasar a la ventana 2D,',
+          'donde la detección y el zoom funcionan siempre.'
         ],
         [
           ['Jugar en la ventana', 'ventana', () => { alVentana(); session.salir(); }],
+          ['Reintentar cámara', 'reintentar-cam', () => {
+            freezeWarned = false;
+            reopenAttempted = false;
+            playKickAttempted = false;
+            tryRecoverCamera().then(() => showMenu());
+          }],
           ['Seguir igual', 'seguir-igual', showMenu],
           ['Salir', 'salir', () => session.salir()]
         ]
@@ -380,8 +438,22 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
 
     if (phase === 'jugando') {
       match.pasar(dt);
-      if (!watchdog.frenada(now)) {
-        const pending = vision.analizar(video);
+      if (!watchdog.frenada(now) && activeVideo) {
+        const track = activeVideo.srcObject?.getVideoTracks?.()[0] || null;
+        const lRes = lightMonitor.sampleVideo(activeVideo, track, now);
+        if (lRes.changed && lRes.state) {
+          alActualizarLuz?.(lRes.state);
+          const adv = getPalomasAdvice(lRes.state, { vrSupported: true, arSupported: true, camOn: true });
+          lightTip = adv.xrShortTip || '';
+        }
+        // Zoomed AI inference: when looking through the optical scope at distant pigeons,
+        // crop right around where the weapon's scope is aiming so the AI spots far-away birds!
+        const scopeInfo = weapons.miraReal?.();
+        const aiZoom = scopeInfo && scopeInfo.enCamara && scopeInfo.zoom > 1.25 ? Math.min(4.5, scopeInfo.zoom) : 1;
+        const pending =
+          aiZoom > 1.05
+            ? vision.analizar(activeVideo, aiZoom, scopeInfo.centerU, scopeInfo.centerV)
+            : vision.analizar(activeVideo);
         if (pending) {
           readHead();
           const snapPos = headPos.clone();
@@ -390,7 +462,7 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
             if (phase !== 'jugando' || watchdog.frenada()) return;
             const tNow = performance.now();
             for (let i = cooldowns.length - 1; i >= 0; i--) if (cooldowns[i].hasta < tNow) cooldowns.splice(i, 1);
-            const aspect = (video.videoWidth || 4) / Math.max(1, video.videoHeight || 3);
+            const aspect = (activeVideo.videoWidth || 4) / Math.max(1, activeVideo.videoHeight || 3);
             const th = Math.tan((cal.fov / 2) * DEG);
             const projected = [];
             for (const b of boxes) {
@@ -405,7 +477,7 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
             tracker.actualizar(projected, tNow);
             for (const tr of tracker.pistas) {
               const ang = Math.max(tr.w, tr.h);
-              const dEst = Math.min(12, Math.max(1.5, 0.3 / Math.max(ang, 0.01)));
+              const dEst = Math.min(distProfile.dMax, Math.max(distProfile.dMin, distProfile.scaleRef / Math.max(ang, 0.01)));
               tr.dist = tr.dist ? tr.dist + (dEst - tr.dist) * 0.3 : dEst;
               tr.desde = snapPos;
               const kind = tracker.tipo(tr);
@@ -421,7 +493,13 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
             }
             const nP = tracker.pistas.filter((t) => tracker.tipo(t) === 'paloma').length;
             const nO = tracker.pistas.filter((t) => tracker.tipo(t) === 'otro').length;
-            statusLine = nP || nO ? `veo ${nP} ${nP === 1 ? 'paloma' : 'palomas'}${nO ? ` y ${nO} pájaros más` : ''}` : 'no veo pájaros: mirá hacia ellos, quieto';
+            const zNow = weapons.estado().zoom;
+            const zTag = zNow > 1.08 ? `Mira ×${zNow.toFixed(1)} · ` : '';
+            statusLine = lightTip
+              ? lightTip
+              : nP || nO
+                ? `${zTag}veo ${nP} ${nP === 1 ? 'paloma' : 'palomas'}${nO ? ` y ${nO} pájaros más` : ''}`
+                : `${zTag}buscá palomas por la mira (stick der.: zoom)`;
           });
         }
       }

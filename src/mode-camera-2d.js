@@ -1,10 +1,25 @@
 import { createMatch, summarizeMatch } from './rules.js';
-import { createBirdTracker } from './vision.js';
+import { AI_DISTANCE_PROFILES, AI_SENSITIVITY_PRESETS, createBirdTracker } from './vision.js';
+import { createLightMonitor, getPalomasAdvice } from './light-advisor.js';
 
 const rand = (a, b) => a + Math.random() * (b - a);
-const ZOOM_STEPS = [1, 2, 4];
+const ZOOM_STEPS = [1, 2, 3, 4, 6];
 
-export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVolver, alCambiarCamara = null, ronda = 90, meta = 3 }) {
+export function startCamera2DPigeons({
+  app,
+  sfx,
+  guardado,
+  vision,
+  stream,
+  alVolver,
+  alCambiarCamara = null,
+  alCambiarVR = null,
+  alCambiarVentana = null,
+  alActualizarLuz = null,
+  vrDisponible = false,
+  ronda = 90,
+  meta = 3
+}) {
   const datos = guardado.datos;
   const wrap = document.createElement('div');
   wrap.className = 'camara';
@@ -14,8 +29,17 @@ export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVol
     <div class="hud-cam">
       <button class="btn-cam" data-b="pausa" type="button">Pausa</button>
       <span class="info"></span>
+      <button class="btn-cam btn-perfil-cam" data-b="perfil" type="button" title="Cambiar distancia / sensibilidad IA">🎯 IA</button>
+      <button class="btn-cam btn-luz-cam" data-b="luz" type="button" title="Ver estado de luminosidad">💡 Luz…</button>
       ${alCambiarCamara ? '<button class="btn-cam" data-b="camara" type="button" title="Cambiar cámara">🔄</button>' : ''}
       <button class="btn-cam" data-b="salir" type="button">Salir</button>
+    </div>
+    <div class="luz-aviso-cam" role="status" aria-live="polite" hidden>
+      <span class="luz-aviso-txt"></span>
+      <div class="luz-aviso-acciones">
+        <button class="btn-cam" data-b="ir-virtual" type="button">${vrDisponible ? '🥽 Jugar VR' : '🪟 Jugar virtual'}</button>
+        <button class="btn-cam" data-b="cerrar-luz" type="button">Ocultar</button>
+      </div>
     </div>
     <div class="pie-cam">Tocá las palomas (mira verde). A los pajaritos (rojo), no.</div>
     <button class="btn-mira" data-b="mira" type="button">Mira ×1</button>
@@ -32,7 +56,18 @@ export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVol
   const btnScope = wrap.querySelector('[data-b=mira]');
   const btnFire = wrap.querySelector('[data-b=disparar]');
   const btnCam = wrap.querySelector('[data-b=camara]');
+  const btnPerfil = wrap.querySelector('[data-b=perfil]');
+  const btnLight = wrap.querySelector('[data-b=luz]');
+  const lightAlertEl = wrap.querySelector('.luz-aviso-cam');
+  const lightAlertTxt = wrap.querySelector('.luz-aviso-txt');
+  const btnGoVirtual = wrap.querySelector('[data-b=ir-virtual]');
+  const btnCloseLight = wrap.querySelector('[data-b=cerrar-luz]');
   const ctx = canvas.getContext('2d');
+
+  const lightMonitor = createLightMonitor({ intervalMs: 1000, confirmCount: 2 });
+  let lightReport = null;
+  let dismissedLightLevel = null;
+  let poorLightSec = 0;
 
   let activeStream = stream;
   let camToast = '';
@@ -41,7 +76,26 @@ export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVol
   video.srcObject = activeStream;
   video.play().catch(() => {});
 
-  const tracker = createBirdTracker();
+  const getAiCfg = () => ({
+    dist: AI_DISTANCE_PROFILES[datos.iaPerfil] || AI_DISTANCE_PROFILES.media,
+    sens: AI_SENSITIVITY_PRESETS[datos.iaSensibilidad] || AI_SENSITIVITY_PRESETS.alta
+  });
+  const initialAi = getAiCfg();
+  const tracker = createBirdTracker({
+    cerca: initialAi.dist.nearRad,
+    minHits: initialAi.sens.minHits,
+    palomaMin: initialAi.sens.palomaMin
+  });
+  const applyAiProfile = () => {
+    const { dist, sens } = getAiCfg();
+    vision?.configurar?.({ umbral: sens.umbral, minBoxPx: dist.minBoxPx, inputWidth: dist.inputWidth });
+    tracker.configurar?.({ cerca: dist.nearRad, minHits: sens.minHits, palomaMin: sens.palomaMin });
+    if (btnPerfil) {
+      const distShort = dist.id === 'cerca' ? 'Cerca' : dist.id === 'media' ? 'Media' : 'Lejos';
+      btnPerfil.textContent = `🎯 ${distShort}·${sens.id[0].toUpperCase()}`;
+    }
+  };
+  applyAiProfile();
   let match = null;
   let phase = 'jugando';
   let lastSeenT = performance.now();
@@ -73,9 +127,22 @@ export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVol
     return { x: (cw - vw * scale) / 2, y: (ch - vh * scale) / 2, w: vw * scale, h: vh * scale };
   }
 
-  function setZoom(z) {
+  async function setZoom(z) {
     zoom = z;
-    video.style.transform = `scale(${z})`;
+    const track = activeStream?.getVideoTracks?.()[0];
+    let hwZoomApplied = false;
+    if (track?.getCapabilities && track?.applyConstraints) {
+      try {
+        const caps = track.getCapabilities();
+        if (caps?.zoom && typeof caps.zoom.max === 'number' && caps.zoom.max > 1) {
+          const hwZ = Math.max(caps.zoom.min || 1, Math.min(caps.zoom.max, z));
+          await track.applyConstraints({ advanced: [{ zoom: hwZ }] });
+          hwZoomApplied = hwZ > 1.05;
+        }
+      } catch {}
+    }
+    const visualScale = hwZoomApplied ? Math.max(1, z / (track?.getSettings?.().zoom || 1)) : z;
+    video.style.transform = `scale(${visualScale})`;
     btnScope.textContent = `Mira ×${z}`;
     btnFire.hidden = z === 1;
   }
@@ -84,6 +151,20 @@ export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVol
     sfx.toque();
     setZoom(ZOOM_STEPS[(ZOOM_STEPS.indexOf(zoom) + 1) % ZOOM_STEPS.length]);
   });
+
+  if (btnPerfil) {
+    const distOrder = ['cerca', 'media', 'lejos'];
+    btnPerfil.addEventListener('click', () => {
+      sfx.toque();
+      const cur = distOrder.includes(datos.iaPerfil) ? datos.iaPerfil : 'media';
+      const next = distOrder[(distOrder.indexOf(cur) + 1) % distOrder.length];
+      datos.iaPerfil = next;
+      guardado.guardar();
+      applyAiProfile();
+      camToast = `Perfil IA: ${AI_DISTANCE_PROFILES[next].label}`;
+      camToastUntil = performance.now() + 2400;
+    });
+  }
 
   btnFire.addEventListener('click', () => {
     if (phase !== 'jugando') return;
@@ -127,6 +208,8 @@ export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVol
   function hitTrack(tr, t) {
     if (tracker.tipo(tr) === 'paloma') {
       const pts = match.paloma('posada');
+      datos.total = (datos.total || 0) + 1;
+      guardado.guardar();
       for (let i = 0; i < 40; i++) {
         particles.push({
           x: t.x,
@@ -203,25 +286,51 @@ export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVol
     );
   }
 
-  function exit() {
+  function exit(nextFn = null) {
     if (closed) return;
     closed = true;
-    if (activeStream) {
-      for (const track of activeStream.getTracks()) track.stop();
-      activeStream = null;
-    }
-    alVolver();
+    setZoom(1);
+    video.srcObject = null;
+    if (typeof nextFn === 'function') nextFn();
+    else alVolver();
   }
+
+  function renderLightBar(forceShow = false) {
+    if (!lightReport) return;
+    const adv = getPalomasAdvice(lightReport, { vrSupported: vrDisponible, arSupported: false, camOn: true });
+    btnLight.textContent = `${adv.meta.icon} ${adv.meta.shortLabel} ${lightReport.score}%`;
+    btnLight.className = `btn-cam btn-luz-cam tono-${adv.meta.tone}`;
+    lightAlertEl.className = `luz-aviso-cam tono-${adv.meta.tone}`;
+    lightAlertTxt.textContent = `${adv.meta.icon} ${adv.headline} ${adv.tips[0] || ''}`;
+    if (forceShow) lightAlertEl.hidden = false;
+    else if (!adv.meta.poorForCamera) lightAlertEl.hidden = true;
+  }
+
+  btnLight.addEventListener('click', () => {
+    if (!lightReport) return;
+    if (lightAlertEl.hidden) renderLightBar(true);
+    else {
+      lightAlertEl.hidden = true;
+      dismissedLightLevel = lightReport.level;
+    }
+  });
+
+  btnCloseLight.addEventListener('click', () => {
+    lightAlertEl.hidden = true;
+    dismissedLightLevel = lightReport?.level || null;
+  });
+
+  btnGoVirtual.addEventListener('click', () => {
+    if (vrDisponible && alCambiarVR) exit(alCambiarVR);
+    else if (alCambiarVentana) exit(alCambiarVentana);
+    else exit();
+  });
 
   if (btnCam && alCambiarCamara) {
     btnCam.addEventListener('click', async () => {
       sfx.toque();
       btnCam.disabled = true;
       try {
-        if (activeStream) {
-          for (const track of activeStream.getTracks()) track.stop();
-          activeStream = null;
-        }
         const res = await alCambiarCamara();
         if (res?.stream && !closed) {
           activeStream = res.stream;
@@ -248,7 +357,7 @@ export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVol
       ['Volver', exit]
     ]);
   });
-  wrap.querySelector('[data-b=salir]').addEventListener('click', exit);
+  wrap.querySelector('[data-b=salir]').addEventListener('click', () => exit());
 
   let lastFrame = performance.now();
   function tick() {
@@ -268,6 +377,29 @@ export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVol
 
     if (phase === 'jugando') {
       match.pasar(dt);
+      if (video.readyState >= 2) {
+        const track = activeStream?.getVideoTracks?.()[0] || null;
+        const lRes = lightMonitor.sampleVideo(video, track, now);
+        if (lRes.state) {
+          const prevLevel = lightReport?.level;
+          lightReport = lRes.state;
+          const adv = getPalomasAdvice(lightReport, { vrSupported: vrDisponible, arSupported: false, camOn: true });
+          if (lRes.changed || prevLevel !== lightReport.level) {
+            alActualizarLuz?.(lightReport);
+            renderLightBar(false);
+          } else {
+            btnLight.textContent = `${adv.meta.icon} ${adv.meta.shortLabel} ${lightReport.score}%`;
+          }
+          if (adv.meta.poorForCamera) {
+            poorLightSec += dt;
+            if (poorLightSec >= 2.8 && dismissedLightLevel !== lightReport.level && lightAlertEl.hidden) {
+              renderLightBar(true);
+            }
+          } else {
+            poorLightSec = 0;
+          }
+        }
+      }
       const pending = video.readyState >= 2 ? vision.analizar(video, zoom) : null;
       if (pending) {
         pending.then((boxes) => {
@@ -397,14 +529,16 @@ export function startCamera2DPigeons({ app, sfx, guardado, vision, stream, alVol
       infoEl.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}   ${d.palomas}/${d.meta} palomas   ${'❤'.repeat(d.vidas)}${'·'.repeat(3 - d.vidas)}`;
     }
     const visErr = typeof vision.error === 'function' ? vision.error() : '';
+    const visStats = typeof vision.stats === 'function' ? vision.stats() : null;
+    const diag = visStats ? `${Math.round(visStats.ms || 0)}ms · ${zoom}×` : `${zoom}×`;
     footerEl.textContent =
       now < camToastUntil
         ? camToast
         : visErr
           ? `⚠️ IA: ${visErr}`
           : noBirdSec > 6
-            ? 'No veo pájaros. Si están lejos, probá "Mira ×2" o "Mira ×4" para acercar la IA.'
-            : 'Tocá las palomas (mira verde). A los pajaritos (rojo), no.';
+            ? `No veo pájaros (${diag}). Probá "Mira ×2/×4/×6" o tocá 🎯 Perfil.`
+            : `Tocá las palomas (mira verde). A los pajaritos (rojo), no. (${diag})`;
   }
 
   startMatch();

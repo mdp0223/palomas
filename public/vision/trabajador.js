@@ -13,8 +13,28 @@ const mp = exports
 // las palomas en la lista de especies (familia Columbidae)
 const COLUMBIDAE = /^(Columba|Patagioenas|Zenaida|Streptopelia|Columbina|Leptotila|Geopelia|Ocyphaps|Hemiphaga|Spilopelia|Treron|Ducula|Ptilinopus) /
 let detector, clasificador, nombres, esPaloma
+let minBoxPx = 4
 const recorte = new OffscreenCanvas(224, 224)
 const g = recorte.getContext('2d', { willReadFrequently: true })
+const detCanvas = new OffscreenCanvas(640, 480)
+const detCtx = detCanvas.getContext('2d', { willReadFrequently: true })
+
+function detectFrame(img, W, H) {
+  try {
+    return (detector.detect(img).detections) || []
+  } catch {
+    if (detCanvas.width !== W || detCanvas.height !== H) {
+      detCanvas.width = W
+      detCanvas.height = H
+    }
+    detCtx.drawImage(img, 0, 0, W, H)
+    try {
+      return (detector.detect(detCanvas).detections) || []
+    } catch {
+      return (detector.detect(detCtx.getImageData(0, 0, W, H)).detections) || []
+    }
+  }
+}
 
 onmessage = async e => {
   const m = e.data
@@ -23,8 +43,8 @@ onmessage = async e => {
       const fs = await mp.FilesetResolver.forVisionTasks(m.base + 'wasm')
       detector = await mp.ObjectDetector.createFromOptions(fs, {
         baseOptions: { modelAssetPath: m.base + 'efficientdet_lite0.tflite', delegate: 'CPU' },
-        scoreThreshold: m.umbral ?? 0.22,
-        maxResults: 10,
+        scoreThreshold: m.umbral ?? 0.14,
+        maxResults: 12,
         runningMode: 'IMAGE',
         categoryAllowlist: ['bird']
       })
@@ -35,7 +55,17 @@ onmessage = async e => {
       })
       nombres = (await (await fetch(m.base + 'inat_aves.txt')).text()).split(/\r?\n/).map(s => s.trim())
       esPaloma = nombres.map(n => COLUMBIDAE.test(n))
+      if (typeof m.minBoxPx === 'number') minBoxPx = Math.max(2, m.minBoxPx)
       postMessage({ tipo: 'listo' })
+    } catch (err) { postMessage({ tipo: 'error', error: String(err && err.message || err) }) }
+    return
+  }
+  if (m.tipo === 'config') {
+    try {
+      if (typeof m.minBoxPx === 'number') minBoxPx = Math.max(2, m.minBoxPx)
+      if (detector && typeof m.umbral === 'number') {
+        await detector.setOptions({ scoreThreshold: m.umbral })
+      }
     } catch (err) { postMessage({ tipo: 'error', error: String(err && err.message || err) }) }
     return
   }
@@ -43,11 +73,13 @@ onmessage = async e => {
     const img = m.imagen, W = img.width, H = img.height
     const t0 = performance.now()
     const cajas = []
+    let rawCount = 0
     try {
-      const dets = detector.detect(img).detections || []
+      const dets = detectFrame(img, W, H)
+      rawCount = dets.length
       for (const d of dets) {
         const b = d.boundingBox
-        if (!b || b.width < 6 || b.height < 6) continue
+        if (!b || b.width < minBoxPx || b.height < minBoxPx) continue
         const puntaje = (d.categories && d.categories[0] && d.categories[0].score) || 0
         const caja = {
           x: b.originX / W,
@@ -90,7 +122,7 @@ onmessage = async e => {
       }
     } catch (err) { postMessage({ tipo: 'error', error: String(err && err.message || err) }) }
     img.close()
-    postMessage({ tipo: 'resultado', id: m.id, cajas, ms: performance.now() - t0 })
+    postMessage({ tipo: 'resultado', id: m.id, cajas, rawCount, ms: performance.now() - t0 })
   }
 }
 })()

@@ -1,21 +1,31 @@
 import * as THREE from 'three';
 import { createPanel, drawText, PALETTE, PX_PER_M } from './ui3d.js';
+import { getSharedToonGradientMap, makeToonMat } from './stylized-art.js';
 
+const gradientMap = getSharedToonGradientMap();
 const matCache = new Map();
-function lambert(color, opts = {}) {
+function toonMat(color, opts = {}) {
   const key = color + JSON.stringify(opts);
-  if (!matCache.has(key)) matCache.set(key, new THREE.MeshLambertMaterial({ color, ...opts }));
+  if (!matCache.has(key)) {
+    matCache.set(key, makeToonMat({ gradientMap, color, shared: true, ...opts }));
+  }
   return matCache.get(key);
 }
 
 const sphereGeo = new THREE.SphereGeometry(1, 16, 12);
+sphereGeo.userData.shared = true;
 const coneGeo = new THREE.ConeGeometry(1, 1, 8);
+coneGeo.userData.shared = true;
 const legGeo = new THREE.CylinderGeometry(1, 1, 1, 5);
+legGeo.userData.shared = true;
+const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+boxGeo.userData.shared = true;
 
-function addPart(geo, mat, [x, y, z], [sx, sy, sz], parent) {
+function addPart(geo, mat, [x, y, z], [sx, sy, sz], parent, castShadow = false) {
   const m = new THREE.Mesh(geo, mat);
   m.position.set(x, y, z);
   m.scale.set(sx, sy, sz);
+  m.castShadow = castShadow;
   parent.add(m);
   return m;
 }
@@ -42,10 +52,10 @@ export function createBirdModel(species) {
   body.position.y = 0.11;
   scaler.add(body);
 
-  addPart(sphereGeo, lambert(c.cuerpo), [0, 0, 0], [0.075, 0.068, 0.12], body);
-  addPart(sphereGeo, lambert(c.cuello), [0, 0.035, -0.07], [0.055, 0.06, 0.05], body);
+  addPart(sphereGeo, toonMat(c.cuerpo), [0, 0, 0], [0.075, 0.068, 0.12], body, true);
+  addPart(sphereGeo, toonMat(c.cuello), [0, 0.035, -0.07], [0.055, 0.06, 0.05], body, true);
 
-  const tail = addPart(new THREE.BoxGeometry(1, 1, 1), lambert(c.cola), [0, 0.012, 0.15], [0.06, 0.012, 0.09], body);
+  const tail = addPart(boxGeo, toonMat(c.cola), [0, 0.012, 0.15], [0.06, 0.012, 0.09], body, true);
   tail.rotation.x = -0.25;
 
   const foldedWings = new THREE.Group();
@@ -53,14 +63,14 @@ export function createBirdModel(species) {
 
   const openWings = [];
   for (const side of [-1, 1]) {
-    addPart(sphereGeo, lambert(c.ala), [side * 0.058, 0.012, 0.025], [0.022, 0.045, 0.1], foldedWings);
-    addPart(sphereGeo, lambert(c.raya), [side * 0.07, 0, 0.07], [0.012, 0.03, 0.025], foldedWings);
+    addPart(sphereGeo, toonMat(c.ala), [side * 0.058, 0.012, 0.025], [0.022, 0.045, 0.1], foldedWings, true);
+    addPart(sphereGeo, toonMat(c.raya), [side * 0.07, 0, 0.07], [0.012, 0.03, 0.025], foldedWings);
 
     const wing = new THREE.Group();
     wing.position.set(side * 0.05, 0.03, -0.01);
     body.add(wing);
-    addPart(sphereGeo, lambert(c.ala), [side * 0.15, 0, 0.02], [0.15, 0.012, 0.07], wing);
-    addPart(sphereGeo, lambert(c.raya), [side * 0.24, 0.002, 0.045], [0.06, 0.013, 0.04], wing);
+    addPart(sphereGeo, toonMat(c.ala), [side * 0.15, 0, 0.02], [0.15, 0.012, 0.07], wing, true);
+    addPart(sphereGeo, toonMat(c.raya), [side * 0.24, 0.002, 0.045], [0.06, 0.013, 0.04], wing);
     wing.userData.lado = side;
     wing.visible = false;
     openWings.push(wing);
@@ -69,26 +79,26 @@ export function createBirdModel(species) {
   const head = new THREE.Group();
   head.position.set(0, 0.085, -0.1);
   body.add(head);
-  addPart(sphereGeo, lambert(c.cabeza), [0, 0, 0], [0.04, 0.042, 0.045], head);
+  addPart(sphereGeo, toonMat(c.cabeza), [0, 0, 0], [0.04, 0.042, 0.045], head, true);
 
-  const beak = addPart(coneGeo, lambert(c.pico), [0, -0.005, -0.055], [0.011, 0.03, 0.011], head);
+  const beak = addPart(coneGeo, toonMat(c.pico), [0, -0.005, -0.055], [0.011, 0.03, 0.011], head);
   beak.rotation.x = -Math.PI / 2;
-  if (!isSmall) addPart(sphereGeo, lambert(0xf2f2f2), [0, 0.005, -0.04], [0.012, 0.008, 0.01], head);
+  if (!isSmall) addPart(sphereGeo, toonMat(0xf2f2f2), [0, 0.005, -0.04], [0.012, 0.008, 0.01], head);
 
   for (const side of [-1, 1]) {
-    addPart(sphereGeo, lambert(c.ojo), [side * 0.03, 0.012, -0.02], [0.009, 0.009, 0.009], head);
-    addPart(sphereGeo, lambert(0x050505), [side * 0.037, 0.012, -0.022], [0.004, 0.004, 0.004], head);
+    addPart(sphereGeo, toonMat(c.ojo), [side * 0.03, 0.012, -0.02], [0.009, 0.009, 0.009], head);
+    addPart(sphereGeo, toonMat(0x050505), [side * 0.037, 0.012, -0.022], [0.0042, 0.0042, 0.0042], head);
   }
 
-  if (species === 'benteveo') addPart(sphereGeo, lambert(0xffffff), [0, 0.02, -0.005], [0.043, 0.01, 0.04], head);
+  if (species === 'benteveo') addPart(sphereGeo, toonMat(0xffffff), [0, 0.02, -0.005], [0.043, 0.01, 0.04], head);
   if (species === 'cardenal') {
-    const crest = addPart(coneGeo, lambert(0xdf1a1a), [0, 0.05, 0.01], [0.015, 0.05, 0.02], head);
+    const crest = addPart(coneGeo, toonMat(0xdf1a1a), [0, 0.05, 0.01], [0.015, 0.05, 0.02], head);
     crest.rotation.x = 0.4;
   }
 
   const legs = [];
   for (const side of [-1, 1]) {
-    legs.push(addPart(legGeo, lambert(c.pata), [side * 0.025, 0.03, -0.01], [0.006, 0.06, 0.006], scaler));
+    legs.push(addPart(legGeo, toonMat(c.pata), [side * 0.025, 0.03, -0.01], [0.006, 0.06, 0.006], scaler));
   }
 
   return {
@@ -115,6 +125,7 @@ const fxGeos = {
   tiro: new THREE.CylinderGeometry(0.003, 0.003, 1, 5).rotateX(Math.PI / 2).translate(0, 0, 0.5),
   destello: new THREE.SphereGeometry(0.02, 8, 6)
 };
+for (const geo of Object.values(fxGeos)) geo.userData.shared = true;
 
 const CONFETTI_COLORS = [0xe8908d, 0xe9cf76, 0x93cb8d, 0x95b3ee, 0xbfa3c9, 0xe8b080];
 export const FX_CYCLE = ['plumas', 'confeti', 'puf', 'chispas'];

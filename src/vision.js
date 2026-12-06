@@ -1,8 +1,48 @@
 // Visión por computadora (MediaPipe Worker + tracking + detector de cámara frenada en Quest)
 
-export async function createBirdVision(basePath = './vision/', { umbral = 0.22 } = {}) {
+export const AI_DISTANCE_PROFILES = {
+  cerca: {
+    id: 'cerca',
+    label: 'Cerca · Balcón (2–6 m)',
+    minBoxPx: 6,
+    inputWidth: 640,
+    dMin: 1.5,
+    dMax: 8,
+    scaleRef: 0.28,
+    nearRad: 0.14
+  },
+  media: {
+    id: 'media',
+    label: 'Media · Patio/Vereda (5–14 m)',
+    minBoxPx: 4,
+    inputWidth: 768,
+    dMin: 2.0,
+    dMax: 14,
+    scaleRef: 0.3,
+    nearRad: 0.12
+  },
+  lejos: {
+    id: 'lejos',
+    label: 'Lejos · Calle/Techo (10–30 m)',
+    minBoxPx: 3,
+    inputWidth: 896,
+    dMin: 4.0,
+    dMax: 24,
+    scaleRef: 0.34,
+    nearRad: 0.1
+  }
+};
+
+export const AI_SENSITIVITY_PRESETS = {
+  alta: { id: 'alta', label: 'Alta (detecta fácil)', umbral: 0.10, minHits: 1, palomaMin: 0.12 },
+  media: { id: 'media', label: 'Media (equilibrada)', umbral: 0.15, minHits: 1, palomaMin: 0.16 },
+  estricta: { id: 'estricta', label: 'Estricta (menos falsos)', umbral: 0.22, minHits: 2, palomaMin: 0.20 }
+};
+
+export async function createBirdVision(basePath = './vision/', { umbral = 0.14, minBoxPx = 4, inputWidth = 768 } = {}) {
   const baseUrl = new URL(basePath, location.href).href;
   const worker = new Worker(baseUrl + 'trabajador.js');
+  let maxInputWidth = inputWidth;
 
   await new Promise((resolve, reject) => {
     worker.onmessage = (e) => {
@@ -10,7 +50,7 @@ export async function createBirdVision(basePath = './vision/', { umbral = 0.22 }
       else if (e.data.tipo === 'error') reject(new Error(e.data.error));
     };
     worker.onerror = (e) => reject(new Error(e.message || 'No arrancó el reconocedor'));
-    worker.postMessage({ tipo: 'iniciar', base: baseUrl, umbral });
+    worker.postMessage({ tipo: 'iniciar', base: baseUrl, umbral, minBoxPx });
   });
 
   let busy = false;
@@ -18,11 +58,22 @@ export async function createBirdVision(basePath = './vision/', { umbral = 0.22 }
   let pending = null;
   let pendingCrop = null;
   let lastMs = 0;
+  let lastRawCount = 0;
   let lastError = '';
+
+  const cropCanvas = document.createElement('canvas');
+  const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: false });
 
   worker.onmessage = (e) => {
     if (e.data.tipo === 'error') {
       lastError = e.data.error || 'Error en reconocedor';
+      if (pending) {
+        const res = pending;
+        pending = null;
+        pendingCrop = null;
+        busy = false;
+        res([]);
+      }
       return;
     }
     if (e.data.tipo !== 'resultado' || !pending) return;
@@ -32,6 +83,7 @@ export async function createBirdVision(basePath = './vision/', { umbral = 0.22 }
     pendingCrop = null;
     busy = false;
     lastMs = e.data.ms || 0;
+    lastRawCount = e.data.rawCount || 0;
     const raw = e.data.cajas || [];
     if (!crop) {
       res(raw);
@@ -49,35 +101,44 @@ export async function createBirdVision(basePath = './vision/', { umbral = 0.22 }
   };
 
   return {
-    analizar(video, zoom = 1) {
+    configurar({ umbral: nextUmbral, minBoxPx: nextMinBox, inputWidth: nextWidth } = {}) {
+      if (typeof nextWidth === 'number' && nextWidth >= 320) maxInputWidth = nextWidth;
+      worker.postMessage({ tipo: 'config', umbral: nextUmbral, minBoxPx: nextMinBox });
+    },
+    analizar(video, zoom = 1, centerU = 0.5, centerV = 0.5) {
       if (busy || !video || !video.videoWidth || !video.videoHeight) return null;
       busy = true;
       const vw = video.videoWidth;
       const vh = video.videoHeight;
       const z = Math.max(1, Number(zoom) || 1);
 
-      let bmpPromise;
       let crop = null;
+      let sx = 0;
+      let sy = 0;
+      let sw = vw;
+      let sh = vh;
+      let targetW = Math.min(maxInputWidth, vw);
+      let targetH = Math.max(2, Math.round((targetW * vh) / vw));
+
       if (z > 1.05) {
-        const sw = Math.max(64, Math.round(vw / z));
-        const sh = Math.max(64, Math.round(vh / z));
-        const sx = Math.floor((vw - sw) / 2);
-        const sy = Math.floor((vh - sh) / 2);
-        const targetW = Math.min(768, sw);
-        const targetH = Math.max(2, Math.round((targetW * sh) / sw));
+        sw = Math.max(64, Math.round(vw / z));
+        sh = Math.max(64, Math.round(vh / z));
+        const cu = Math.max(0, Math.min(1, Number.isFinite(centerU) ? centerU : 0.5));
+        const cv = Math.max(0, Math.min(1, Number.isFinite(centerV) ? centerV : 0.5));
+        sx = Math.max(0, Math.min(vw - sw, Math.round(cu * vw - sw / 2)));
+        sy = Math.max(0, Math.min(vh - sh, Math.round(cv * vh - sh / 2)));
+        targetW = Math.min(maxInputWidth, sw);
+        targetH = Math.max(2, Math.round((targetW * sh) / sw));
         crop = { ox: sx / vw, oy: sy / vh, sw: sw / vw, sh: sh / vh };
-        bmpPromise = createImageBitmap(video, sx, sy, sw, sh, {
-          resizeWidth: targetW,
-          resizeHeight: targetH,
-          resizeQuality: 'medium'
-        });
-      } else {
-        const w = Math.min(768, vw);
-        const h = Math.max(2, Math.round((w * vh) / vw));
-        bmpPromise = createImageBitmap(video, { resizeWidth: w, resizeHeight: h, resizeQuality: 'medium' });
       }
 
-      return bmpPromise
+      if (cropCanvas.width !== targetW || cropCanvas.height !== targetH) {
+        cropCanvas.width = targetW;
+        cropCanvas.height = targetH;
+      }
+      cropCtx.drawImage(video, sx, sy, sw, sh, 0, 0, targetW, targetH);
+
+      return createImageBitmap(cropCanvas)
         .then(
           (bmp) =>
             new Promise((resolve) => {
@@ -94,6 +155,7 @@ export async function createBirdVision(basePath = './vision/', { umbral = 0.22 }
         });
     },
     ms: () => lastMs,
+    stats: () => ({ ms: lastMs, rawCount: lastRawCount, error: lastError }),
     error: () => lastError,
     cerrar() {
       worker.terminate();
@@ -195,11 +257,16 @@ export async function openEnvironmentCamera(deviceId = null) {
     throw new Error('Este navegador no permite acceso a la cámara (requiere HTTPS).');
   }
 
+  const isQuest = /OculusBrowser|Quest/i.test(navigator.userAgent || '');
+  const idealSize = isQuest
+    ? { width: { ideal: 1280 }, height: { ideal: 960 }, frameRate: { ideal: 30 } }
+    : { width: { ideal: 1920 }, height: { ideal: 1080 } };
+
   if (deviceId) {
     try {
-      return await requestStream({ deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } });
+      return await requestStream({ deviceId: { exact: deviceId }, ...idealSize });
     } catch {
-      return await requestStream({ facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } });
+      return await requestStream({ facingMode: { ideal: 'environment' }, ...idealSize });
     }
   }
 
@@ -209,7 +276,7 @@ export async function openEnvironmentCamera(deviceId = null) {
   const savedId = getSavedCameraId();
   if (savedId && preDevices.some((d) => d.deviceId === savedId)) {
     try {
-      return await requestStream({ deviceId: { exact: savedId }, width: { ideal: 1920 }, height: { ideal: 1080 } });
+      return await requestStream({ deviceId: { exact: savedId }, ...idealSize });
     } catch {
       saveCameraId(null);
     }
@@ -219,12 +286,12 @@ export async function openEnvironmentCamera(deviceId = null) {
     const picked = pickBestBackCamera(preDevices);
     if (picked?.device?.deviceId) {
       try {
-        return await requestStream({ deviceId: { exact: picked.device.deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } });
+        return await requestStream({ deviceId: { exact: picked.device.deviceId }, ...idealSize });
       } catch {}
     }
   }
 
-  const initialStream = await requestStream({ facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } });
+  const initialStream = await requestStream({ facingMode: { ideal: 'environment' }, ...idealSize });
 
   const devices = await listVideoDevices();
   if (devices.length <= 1) return initialStream;
@@ -237,21 +304,29 @@ export async function openEnvironmentCamera(deviceId = null) {
   if (picked?.device?.deviceId && picked.device.deviceId !== activeId && picked.score > activeScore + 10) {
     for (const t of initialStream.getTracks()) t.stop();
     try {
-      return await requestStream({ deviceId: { exact: picked.device.deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } });
+      return await requestStream({ deviceId: { exact: picked.device.deviceId }, ...idealSize });
     } catch {
-      return await requestStream({ facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } });
+      return await requestStream({ facingMode: { ideal: 'environment' }, ...idealSize });
     }
   }
 
   return initialStream;
 }
 
-export function createBirdTracker({ cerca = 0.12, vida = 1400 } = {}) {
+export function createBirdTracker({ cerca = 0.12, vida = 1400, minHits = 1, palomaMin = 0.14 } = {}) {
   let nextId = 0;
   const pistas = [];
+  let cfgMinHits = minHits;
+  let cfgPalomaMin = palomaMin;
+  let cfgCerca = cerca;
 
   return {
     pistas,
+    configurar({ cerca: nextCerca, minHits: nextHits, palomaMin: nextPaloma } = {}) {
+      if (typeof nextCerca === 'number') cfgCerca = nextCerca;
+      if (typeof nextHits === 'number') cfgMinHits = nextHits;
+      if (typeof nextPaloma === 'number') cfgPalomaMin = nextPaloma;
+    },
     actualizar(cajas, now) {
       for (const box of cajas) {
         const cx = box.x + box.w / 2;
@@ -261,7 +336,7 @@ export function createBirdTracker({ cerca = 0.12, vida = 1400 } = {}) {
         for (const tr of pistas) {
           if (tr.visto === now) continue;
           const dist = Math.hypot(tr.cx - cx, tr.cy - cy);
-          if (dist < bestDist && dist < Math.max(cerca, tr.w * 0.9)) {
+          if (dist < bestDist && dist < Math.max(cfgCerca, tr.w * 0.9)) {
             bestDist = dist;
             match = tr;
           }
@@ -300,9 +375,8 @@ export function createBirdTracker({ cerca = 0.12, vida = 1400 } = {}) {
       }
     },
     tipo(tr) {
-      // Si EfficientDet está muy seguro (>=0.30) lo mostramos de inmediato; si es dudoso, pedimos 2 cuadros
-      if (tr.vistos < 2 && tr.maxPuntaje < 0.30) return null;
-      if (tr.suma / tr.vistos >= 0.18 || tr.palomaTop / tr.vistos >= 0.5) return 'paloma';
+      if (tr.vistos < cfgMinHits && tr.maxPuntaje < 0.28) return null;
+      if (tr.suma / tr.vistos >= cfgPalomaMin || tr.palomaTop / tr.vistos >= 0.45) return 'paloma';
       return 'otro';
     },
     sacar(tr) {
@@ -320,12 +394,43 @@ export function createCameraWatchdog(video) {
   let prev = null;
   let lastChange = performance.now();
   let lastCheck = 0;
+  let rvfcFrames = 0;
+  let watchedVideo = null;
+
+  function attachRvfc(v) {
+    if (!v || v === watchedVideo) return;
+    watchedVideo = v;
+    if (typeof v.requestVideoFrameCallback === 'function') {
+      const onFrame = () => {
+        if (watchedVideo !== v) return;
+        rvfcFrames++;
+        lastChange = performance.now();
+        v.requestVideoFrameCallback(onFrame);
+      };
+      try {
+        v.requestVideoFrameCallback(onFrame);
+      } catch {}
+    }
+  }
+  attachRvfc(video);
 
   return {
+    setVideo(nextVideo) {
+      video = nextVideo;
+      prev = null;
+      lastChange = performance.now();
+      attachRvfc(nextVideo);
+    },
+    reset() {
+      prev = null;
+      lastChange = performance.now();
+      lastCheck = 0;
+    },
+    frames: () => rvfcFrames,
     revisar(now = performance.now()) {
-      if (now - lastCheck < 500) return;
+      if (now - lastCheck < 450) return;
       lastCheck = now;
-      if (!video || video.readyState < 2) return;
+      if (!video || video.readyState < 2 || !video.videoWidth) return;
       g.drawImage(video, 0, 0, 16, 12);
       const data = g.getImageData(0, 0, 16, 12).data;
       let diff = 0;
@@ -334,9 +439,9 @@ export function createCameraWatchdog(video) {
           diff += Math.abs(data[i] - prev[i]) + Math.abs(data[i + 1] - prev[i + 1]);
         }
       }
-      if (!prev || diff > 0) lastChange = now;
+      if (!prev || diff > 4) lastChange = now;
       prev = data;
     },
-    frenada: (now = performance.now()) => !video || video.readyState < 2 || now - lastChange > 1500
+    frenada: (now = performance.now()) => !video || video.readyState < 2 || video.paused || now - lastChange > 2200
   };
 }

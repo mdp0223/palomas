@@ -61,8 +61,9 @@ export function createPanel(w, h, paintFn) {
   tex.anisotropy = 4;
   const mesh = new THREE.Mesh(
     new THREE.PlaneGeometry(w, h),
-    new THREE.MeshBasicMaterial({ map: tex, transparent: true })
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false })
   );
+  mesh.renderOrder = 20;
   mesh.userData.repintar = (fn = paintFn) => {
     paintFn = fn;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -79,16 +80,20 @@ export function createButton(w, h, label, { fondo = PALETTE.boton, color = PALET
     drawText(ctx, label, cw / 2, ch / 2 + 2, px * PX_PER_M, color, { max: cw - 24 });
   });
   mesh.userData.esBoton = true;
+  mesh.renderOrder = 21;
   return mesh;
 }
 
 export function disposeTree(obj) {
   obj.traverse((child) => {
-    if (child.geometry) child.geometry.dispose();
+    if (child.geometry && !child.geometry.userData?.shared) {
+      child.geometry.dispose();
+    }
     if (child.material) {
       for (const m of [].concat(child.material)) {
-        if (m.map) m.map.dispose();
-        m.dispose();
+        if (m.map && !m.map.userData?.shared) m.map.dispose();
+        if (m.gradientMap && !m.gradientMap.userData?.shared) m.gradientMap.dispose();
+        if (!m.userData?.shared) m.dispose();
       }
     }
   });

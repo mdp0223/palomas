@@ -36,12 +36,20 @@ button {
 }
 
 .barra-superior {
+  position: sticky;
+  top: 0;
+  z-index: 30;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  margin-bottom: 6px;
+  margin: -10px -8px 10px;
+  padding: 10px 8px;
+  background: rgba(27, 26, 23, 0.94);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--borde);
+  border-radius: 0 0 12px 12px;
 }
 
 .volver-hub {
@@ -236,6 +244,7 @@ button {
   inset: 0;
   background: #000;
   z-index: 20;
+  overflow: hidden;
 }
 
 .camara video,
@@ -248,10 +257,12 @@ button {
 }
 
 .camara video {
+  z-index: 1;
   transition: transform 0.2s ease-out;
 }
 
 .camara canvas {
+  z-index: 2;
   touch-action: none;
   cursor: crosshair;
 }
@@ -261,9 +272,11 @@ button {
   top: 0;
   left: 0;
   right: 0;
+  z-index: 10;
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
   padding: 10px 12px;
   background: rgba(27, 26, 23, 0.82);
 }
@@ -292,6 +305,7 @@ button {
   bottom: 0;
   left: 0;
   right: 0;
+  z-index: 10;
   padding: 10px 14px;
   text-align: center;
   background: rgba(27, 26, 23, 0.82);
@@ -303,6 +317,7 @@ button {
 .btn-disparo {
   position: absolute;
   right: 14px;
+  z-index: 10;
   border-radius: 16px;
   font-weight: 900;
   border: 2px solid var(--borde);
@@ -333,6 +348,7 @@ button {
   position: absolute;
   left: 50%;
   top: 50%;
+  z-index: 30;
   transform: translate(-50%, -50%);
   width: min(520px, calc(100% - 32px));
   background: rgba(27, 26, 23, 0.96);
@@ -375,4 +391,249 @@ button {
 
 .vr canvas {
   display: block;
+}
+
+/* Analizador de luminosidad */
+.luz-card {
+  text-align: left;
+  background: var(--tarjeta);
+  border: 2px solid var(--borde);
+  border-radius: 18px;
+  padding: 14px 16px;
+  margin: 12px 0 14px;
+}
+
+.luz-card.tono-danger {
+  border-color: var(--mal);
+  background: linear-gradient(180deg, rgba(255, 77, 61, 0.16), var(--tarjeta));
+}
+
+.luz-card.tono-warn {
+  border-color: var(--acento);
+  background: linear-gradient(180deg, rgba(242, 179, 61, 0.16), var(--tarjeta));
+}
+
+.luz-card.tono-info {
+  border-color: #5ca4e6;
+}
+
+.luz-card.tono-good {
+  border-color: var(--bien);
+  background: linear-gradient(180deg, rgba(76, 196, 106, 0.14), var(--tarjeta));
+}
+
+.luz-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.luz-titulo {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.luz-badge {
+  font-size: 16px;
+  font-weight: 900;
+  color: var(--texto);
+}
+
+.luz-src {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--suave);
+  border: 1px solid var(--borde);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.luz-btn {
+  background: var(--fondo);
+  color: var(--texto);
+  border: 2px solid var(--acento);
+  border-radius: 11px;
+  padding: 6px 12px;
+  min-height: 38px;
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.luz-btn:focus-visible,
+.luz-cta:focus-visible {
+  outline: 2px solid var(--acento);
+  outline-offset: 2px;
+}
+
+.luz-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.luz-meter-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.luz-meter {
+  flex: 1;
+  height: 11px;
+  border-radius: 999px;
+}
+
+.luz-score {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--suave);
+  font-variant-numeric: tabular-nums;
+}
+
+.luz-texto {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--texto);
+}
+
+.luz-tips {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 14px;
+  color: var(--suave);
+}
+
+.luz-tips li {
+  margin: 3px 0;
+}
+
+.luz-cta {
+  margin-top: 10px;
+  background: var(--bien);
+  color: #132116;
+  font-weight: 900;
+  font-size: 15px;
+  border-radius: 12px;
+  padding: 10px 16px;
+  min-height: 40px;
+}
+
+.luz-cta[hidden] {
+  display: none;
+}
+
+.btn-vr-full {
+  display: block;
+  width: 100%;
+  margin-top: 10px;
+}
+
+.recomendado {
+  box-shadow: 0 0 0 3px var(--bien);
+}
+
+.btn-luz-cam {
+  font-size: 14px;
+  min-width: auto;
+  padding: 8px 10px;
+}
+
+.btn-luz-cam.tono-danger {
+  border-color: var(--mal);
+  color: #ffd5d0;
+  background: rgba(120, 26, 20, 0.88);
+}
+
+.btn-luz-cam.tono-warn {
+  border-color: var(--acento);
+  color: #ffe8b3;
+  background: rgba(96, 66, 16, 0.88);
+}
+
+.btn-luz-cam.tono-good {
+  border-color: var(--bien);
+  color: #ccf5d6;
+  background: rgba(25, 76, 38, 0.88);
+}
+
+.luz-aviso-cam {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(560px, calc(100% - 24px));
+  background: rgba(27, 26, 23, 0.95);
+  border: 2px solid var(--acento);
+  border-radius: 14px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 25;
+}
+
+.luz-aviso-cam.tono-danger {
+  border-color: var(--mal);
+}
+
+.luz-aviso-cam[hidden] {
+  display: none;
+}
+
+.luz-aviso-txt {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--texto);
+}
+
+.luz-aviso-acciones {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Perfiles de Cámara IA */
+.ia-perfiles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0 14px;
+  text-align: left;
+}
+
+.ia-grupo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.ia-lbl {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--suave);
+  margin-right: 4px;
+}
+
+.ia-chip {
+  background: var(--fondo);
+  border: 1.5px solid var(--borde);
+  color: var(--texto);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.ia-chip.elegida {
+  border-color: var(--acento);
+  background: #3a3220;
+  color: var(--acento);
 }

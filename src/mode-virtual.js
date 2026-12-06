@@ -3,6 +3,8 @@ import { createBirdModel, createEffects, FX_CYCLE, setBirdFlying, SONG_BIRDS } f
 import { createMatch, levelConfig, summarizeMatch } from './rules.js';
 import { createButton, createPanel, drawCardBg, drawHeart, drawText, followPanel, PALETTE, PX_PER_M, snapPanel } from './ui3d.js';
 import { createWeaponSystem, GRENADES_PER_ROUND } from './weapons.js';
+import { createLightMonitor, getPalomasAdvice } from './light-advisor.js';
+import { buildIllustratedPlazaEnvironment } from './stylized-art.js';
 
 const CONE_RAD = (55 * Math.PI) / 180;
 const rand = (a, b) => a + Math.random() * (b - a);
@@ -31,14 +33,29 @@ function pointInPoly(poly, x, z) {
 }
 
 const hitMat = new THREE.MeshBasicMaterial({ visible: false });
+hitMat.userData.shared = true;
 const bigHitGeo = new THREE.SphereGeometry(0.2, 10, 8);
+bigHitGeo.userData.shared = true;
 const smallHitGeo = new THREE.SphereGeometry(0.1, 10, 8);
+smallHitGeo.userData.shared = true;
 const shadowGeo = new THREE.CircleGeometry(1, 20).rotateX(-Math.PI / 2);
-const shadowMat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.28, depthWrite: false });
+shadowGeo.userData.shared = true;
+const shadowMat = new THREE.MeshBasicMaterial({
+  color: 0x000000,
+  transparent: true,
+  opacity: 0.28,
+  depthWrite: false,
+  polygonOffset: true,
+  polygonOffsetFactor: -1,
+  polygonOffsetUnits: -2
+});
+shadowMat.userData.shared = true;
 
-export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador 1', ronda = 60, meta }) {
+export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador 1', ronda = 60, meta, sharedMapId = '', sharedMapApi = null, alActualizarLuz = null }) {
   const { mundo, tocable, quitar, vaciar, cada, vibrar } = session;
   const datos = guardado.datos;
+  const mrLightMonitor = createLightMonitor({ intervalMs: 2000, confirmCount: 2 });
+  let mrLightWarn = '';
 
   let phase = 'menu';
   let match = null;
@@ -51,6 +68,47 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
   const floorGroup = new THREE.Group();
   mundo.add(floorGroup);
 
+  let plazaEnv = null;
+  if (!session.hayPassthrough()) {
+    const aniso = Math.min(4, session.renderer.capabilities.getMaxAnisotropy());
+    plazaEnv = buildIllustratedPlazaEnvironment(floorGroup, session.escena, aniso);
+    session.escena.background = new THREE.Color(plazaEnv.bgHex);
+    session.escena.fog = new THREE.Fog(plazaEnv.fogHex, 28, 210);
+  }
+
+  let loadedSharedMap = null;
+  if (sharedMapId && sharedMapApi) {
+    sharedMapApi.loadSharedMap(session.escena, sharedMapId, {
+      renderer: session.renderer,
+      camera: session.camara,
+      THREE,
+      defaultObjects: plazaEnv ? [plazaEnv.envGroup, plazaEnv.skyDome] : []
+    }).then((loaded) => {
+      loadedSharedMap = loaded;
+      session.escena.fog = null;
+      if (loaded?.colliderMeshes?.length) {
+        const ray = new THREE.Raycaster();
+        const origin = new THREE.Vector3();
+        const down = new THREE.Vector3(0, -1, 0);
+        const sampled = [];
+        for (let x = -2.4; x <= 2.4; x += 0.6) {
+          for (let z = -3.8; z <= -0.8; z += 0.6) {
+            origin.set(x, 2.5, z);
+            ray.set(origin, down);
+            const hits = ray.intersectObjects(loaded.colliderMeshes, false);
+            if (hits.length) {
+              const loc = floorGroup.worldToLocal(hits[0].point.clone());
+              if (inPlayCone(loc, floorHeight())) sampled.push(loc);
+            }
+          }
+        }
+        if (sampled.length) planePoints = sampled;
+      }
+    }).catch((err) => {
+      console.warn('[palomas] Error cargando mapa escaneado:', err);
+    });
+  }
+
   const floorHeight = () => (session.espacio === 'local-floor' && mundo.position.y > 0.6 ? mundo.position.y : 1.5);
   const fx = createEffects(floorGroup);
 
@@ -62,6 +120,8 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
       total: () => datos.total || 0,
       granadas: () => grenades,
       usarGranada: () => (grenades > 0 ? (grenades--, true) : false),
+      aves: () => birds,
+      golpearAve: (bird, src, pos, tag) => hitBird(bird, src, pos, tag),
       piso: () => floorGroup.getWorldPosition(new THREE.Vector3()).y,
       tiro: (a, b) => fx.tiro(floorGroup.worldToLocal(a.clone()), floorGroup.worldToLocal(b.clone())),
       explotar: (pos, src) => explodeGrenade(pos, src),
@@ -148,9 +208,9 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
           drawText(ctx, '¡Fuera palomas!', cw / 2, 0.045 * PX_PER_M, 0.05 * PX_PER_M, PALETTE.acento, { peso: 900 });
           [
             'Apuntá a las palomas grises y apretá el gatillo',
-            '(o pellizcá con la mano). A los pajaritos de',
-            'colores NO: cada uno te saca una vida.',
-            'Joystick derecho: mira. B: arma. Agarre: granada. Y: láser.'
+            '(o pellizcá). A los pajaritos de colores NO.',
+            'B: Pistola / Tomates / Bate / armas · Y: láser',
+            'Agarre y soltá moviendo el brazo: lanzar granada'
           ].forEach((line, i) => drawText(ctx, line, cw / 2, (0.093 + i * 0.026) * PX_PER_M, 0.02 * PX_PER_M, PALETTE.suave, { peso: 500 }));
           drawText(ctx, `Nivel ${cfg.n}: espantá ${meta || cfg.meta} palomas en ${ronda} segundos`, cw / 2, 0.205 * PX_PER_M, 0.022 * PX_PER_M, PALETTE.texto, { peso: 800 });
           drawText(
@@ -193,7 +253,7 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
     vaciar(hudGroup);
     hudGroup.visible = true;
     snapPanel(session, hudGroup, 0.62, 32);
-    hudPanel = createPanel(0.42, 0.08, () => {});
+    hudPanel = createPanel(0.42, 0.1, () => {});
     hudGroup.add(hudPanel);
 
     const btnPause = createButton(0.1, 0.055, 'Pausa', { px: 0.024 });
@@ -212,16 +272,20 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
     if (!match || !hudPanel) return;
     const d = match.datos;
     const sec = Math.ceil(d.tiempo);
-    const sig = `${sec}|${d.palomas}|${d.vidas}|${d.racha >= 5}`;
+    const sig = `${sec}|${d.palomas}|${d.vidas}|${d.racha >= 5}|${mrLightWarn}`;
     if (sig === lastHudSig) return;
     lastHudSig = sig;
     hudPanel.userData.repintar((ctx, w, h) => {
-      drawCardBg(ctx, w, h, 'rgba(27,26,23,0.88)');
-      drawText(ctx, `0:${String(sec).padStart(2, '0')}`, 0.02 * PX_PER_M, h / 2 + 3, 0.034 * PX_PER_M, sec <= 10 ? PALETTE.mal : PALETTE.texto, { alinear: 'left' });
+      drawCardBg(ctx, w, h, 'rgba(27,26,23,0.88)', mrLightWarn ? PALETTE.acento : PALETTE.borde);
+      const topY = mrLightWarn ? h * 0.36 : h / 2 + 3;
+      drawText(ctx, `0:${String(sec).padStart(2, '0')}`, 0.02 * PX_PER_M, topY, 0.032 * PX_PER_M, sec <= 10 ? PALETTE.mal : PALETTE.texto, { alinear: 'left' });
       const met = d.palomas >= d.meta;
-      drawText(ctx, `${d.palomas}/${d.meta} palomas${d.racha >= 5 ? ' ×2' : ''}`, w * 0.5, h / 2 + 3, 0.03 * PX_PER_M, met ? PALETTE.bien : PALETTE.acento, { peso: 900 });
+      drawText(ctx, `${d.palomas}/${d.meta} palomas${d.racha >= 5 ? ' ×2' : ''}`, w * 0.5, topY, 0.029 * PX_PER_M, met ? PALETTE.bien : PALETTE.acento, { peso: 900 });
       for (let i = 0; i < 3; i++) {
-        drawHeart(ctx, w - (0.025 + i * 0.03) * PX_PER_M, h / 2, 0.012 * PX_PER_M, i < d.vidas ? PALETTE.mal : '#4a4640');
+        drawHeart(ctx, w - (0.025 + i * 0.03) * PX_PER_M, topY - 3, 0.012 * PX_PER_M, i < d.vidas ? PALETTE.mal : '#4a4640');
+      }
+      if (mrLightWarn) {
+        drawText(ctx, mrLightWarn, w / 2, h * 0.78, 0.017 * PX_PER_M, PALETTE.acento, { peso: 700, max: w - 20 });
       }
     });
   }
@@ -438,9 +502,9 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
       : floorGroup.worldToLocal(session.camara.localToWorld(new THREE.Vector3(0.12, -0.15, -0.2)));
   }
 
-  function hitBird(bird, source, worldPoint) {
+  function hitBird(bird, source, worldPoint, bonusTag = '') {
     if (phase !== 'jugando' || !birds.includes(bird) || bird.fase === 'mareado') return;
-    fx.tiro(shotOrigin(source), floorGroup.worldToLocal(worldPoint.clone()));
+    if (!bonusTag) fx.tiro(shotOrigin(source), floorGroup.worldToLocal(worldPoint.clone()));
     const viewerWorld = mundo.localToWorld(new THREE.Vector3(0, 0, 0));
     const localCenter = floorGroup.worldToLocal(bird.caja.getWorldPosition(new THREE.Vector3()));
 
@@ -465,9 +529,14 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
     const effect = bird.especie === 'palomon' ? 'fuegos' : FX_CYCLE[fxIdx++ % FX_CYCLE.length];
 
     fx.estallar(effect, localCenter);
-    fx.texto(`+${pts}`, localCenter.clone().add(new THREE.Vector3(0, 0.12, 0)), bird.especie === 'palomon' ? '#ffd23f' : PALETTE.acento, viewerWorld);
+    fx.texto(
+      bonusTag ? `${bonusTag} +${pts}` : `+${pts}`,
+      localCenter.clone().add(new THREE.Vector3(0, 0.12, 0)),
+      bonusTag ? '#fde047' : bird.especie === 'palomon' ? '#ffd23f' : PALETTE.acento,
+      viewerWorld
+    );
     sfx.efecto(effect);
-    vibrar(source, 0.7, 70);
+    vibrar(source, 0.75, 75);
     removeBird(bird);
 
     if (prevCount < match.datos.meta && match.datos.palomas >= match.datos.meta) {
@@ -559,20 +628,34 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
       if (bird.t > 0.8) flyAway(bird, true);
     }
 
-    bird.sombra.position.set(pos.x, bird.hasta && bird.fase === 'posada' ? bird.hasta.y + 0.003 : 0.003, pos.z);
+    bird.sombra.position.set(pos.x, bird.hasta && bird.fase === 'posada' ? bird.hasta.y + 0.006 : 0.006, pos.z);
     bird.sombra.visible = bird.fase === 'posada' || pos.y < 1;
   }
 
   cada((now, dt, xrFrame) => {
+    const xrSess = session.sesion?.();
+    if (sharedMapApi?.updateSharedMapCalibrationVR(xrSess, dt, { camera: session.camara })) {
+      return;
+    }
     followPanel(session, menuGroup, 0.7, menuTilt, dt);
     followPanel(session, hudGroup, 0.62, 32, dt);
     floorGroup.position.y = -floorHeight();
     scanPlanes(xrFrame, now);
+    if (session.hayPassthrough?.() && xrFrame) {
+      const est = session.luzEstimada?.(xrFrame);
+      if (est) {
+        const lRes = mrLightMonitor.sampleXR(est, now);
+        if (lRes.changed && lRes.state) {
+          alActualizarLuz?.(lRes.state);
+          const adv = getPalomasAdvice(lRes.state, { vrSupported: true, arSupported: true, camOn: false });
+          mrLightWarn = adv.meta.poorForMR ? adv.xrShortTip : '';
+        }
+      }
+    }
     for (const sp of spinners) sp.rotation.y += dt * 0.8;
     fx.cada(dt);
     weapons.cada(dt);
 
-    const xrSess = session.sesion?.();
     if (phase === 'jugando' && xrSess?.visibilityState && xrSess.visibilityState !== 'visible') pauseMatch();
 
     if (phase === 'jugando') {
@@ -591,6 +674,12 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
   });
 
   session.alCerrar = () => {
+    if (loadedSharedMap && sharedMapApi) {
+      sharedMapApi.unloadSharedMap(session.escena);
+      loadedSharedMap = null;
+    }
+    plazaEnv?.dispose();
+    plazaEnv = null;
     clearBirds();
     weapons.cerrar();
   };
