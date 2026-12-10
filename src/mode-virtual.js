@@ -81,7 +81,7 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
   }
 
   let loadedSharedMap = null;
-  if (sharedMapId && sharedMapApi) {
+  if (sharedMapId && sharedMapApi && !session.hayPassthrough()) {
     sharedMapApi.loadSharedMap(session.escena, sharedMapId, {
       renderer: session.renderer,
       camera: session.camara,

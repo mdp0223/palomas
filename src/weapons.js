@@ -195,21 +195,23 @@ export function createWeaponSystem(session, { sfx, juego }) {
   }
 
   const lensMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
     uniforms: {
       tRT: { value: scopeRT.texture },
       tVid: { value: vidTex },
       useVid: { value: 0 },
+      passthrough: { value: 0 },
       M: { value: new THREE.Matrix3() },
       tanS: { value: Math.tan(((BASE_SCOPE_FOV / zoom) * 0.5) * DEG) },
       tanCam: { value: new THREE.Vector2(1, 1) }
     },
     vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
     fragmentShader: [
-      'uniform sampler2D tRT; uniform sampler2D tVid; uniform float useVid; uniform mat3 M; uniform float tanS; uniform vec2 tanCam;',
+      'uniform sampler2D tRT; uniform sampler2D tVid; uniform float useVid; uniform float passthrough; uniform mat3 M; uniform float tanS; uniform vec2 tanCam;',
       'varying vec2 vUv;',
       'void main(){',
       '  vec4 v = texture2D(tRT, vUv);',
-      '  vec3 col = v.rgb;',
       '  if (useVid > 0.5) {',
       '    vec3 d = M * normalize(vec3((vUv.x * 2.0 - 1.0) * tanS, (vUv.y * 2.0 - 1.0) * tanS, -1.0));',
       '    vec3 bg = vec3(0.02, 0.03, 0.05);',
@@ -218,9 +220,12 @@ export function createWeaponSystem(session, { sfx, juego }) {
       '      vec2 uv = vec2(0.5 + p.x / tanCam.x * 0.5, 0.5 + p.y / tanCam.y * 0.5);',
       '      if (uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0) bg = texture2D(tVid, uv).rgb;',
       '    }',
-      '    col = mix(bg, v.rgb, v.a);',
+      '    gl_FragColor = vec4(mix(bg, v.rgb, v.a), 1.0);',
+      '  } else if (passthrough > 0.5) {',
+      '    gl_FragColor = vec4(v.rgb, v.a);',
+      '  } else {',
+      '    gl_FragColor = vec4(v.rgb, 1.0);',
       '  }',
-      '  gl_FragColor = vec4(col, 1.0);',
       '}'
     ].join('\n')
   });
@@ -1337,8 +1342,18 @@ export function createWeaponSystem(session, { sfx, juego }) {
     }
 
     // Actualizar proyección de la cámara real en el lente óptico (para palomas de verdad lejanas!)
+    if (realCamCfg?.video && (!vidTex || vidTex.image !== realCamCfg.video)) {
+      vidTex?.dispose();
+      vidTex = new THREE.VideoTexture(realCamCfg.video);
+      vidTex.colorSpace = THREE.NoColorSpace;
+      vidTex.minFilter = THREE.LinearFilter;
+      vidTex.magFilter = THREE.LinearFilter;
+      lensMat.uniforms.tVid.value = vidTex;
+    }
     const useRealVideo = Boolean(realCamCfg && vidTex && realCamCfg.activa?.());
+    const isPassthrough = Boolean(session.hayPassthrough?.());
     lensMat.uniforms.useVid.value = useRealVideo ? 1 : 0;
+    lensMat.uniforms.passthrough.value = isPassthrough && !useRealVideo ? 1 : 0;
     if (useRealVideo) {
       renderer.xr.getCamera().matrixWorld.decompose(headPos, headQuat, headScale);
       scopeCam.updateWorldMatrix(true, false);
@@ -1379,22 +1394,37 @@ export function createWeaponSystem(session, { sfx, juego }) {
     }
 
     // Renderizar la capa 3D virtual (aros IA, palomas virtuales, explosiones) a scopeRT
+    // Ocultamos manos/avatares y armas locales para que jamás tapen la realidad en MR o el zoom óptico
     scopeCam.updateMatrixWorld(true);
     lensMesh.visible = false;
     reticleMesh.visible = false;
-    const mainArma = mainCtrl?.userData?.arma;
-    const prevArmaVis = mainArma ? mainArma.visible : false;
-    if (mainArma) mainArma.visible = false;
     const prevLabelVis = labelPanel.visible;
     labelPanel.visible = false;
+    const handsGrp = session.xrKit?.hands?.handsGroup || null;
+    const prevHandsGrpVis = handsGrp ? handsGrp.visible : false;
+    if (handsGrp) handsGrp.visible = false;
+    const prevHandGunVis = handGunHolder.visible;
+    handGunHolder.visible = false;
+    const prevHandBatVis = handBatMesh.visible;
+    handBatMesh.visible = false;
+    const prevHandHeldL = handHeldMesh.left.mesh ? handHeldMesh.left.mesh.visible : false;
+    const prevHandHeldR = handHeldMesh.right.mesh ? handHeldMesh.right.mesh.visible : false;
+    if (handHeldMesh.left.mesh) handHeldMesh.left.mesh.visible = false;
+    if (handHeldMesh.right.mesh) handHeldMesh.right.mesh.visible = false;
     const savedCtrlVis = controles.map((c) => {
+      const held = ctrlState.get(c)?.heldMesh || null;
       const s = {
         c,
+        arma: c.userData.arma?.visible ?? false,
+        held,
+        heldVis: held ? held.visible : false,
         laser: c.userData.laser?.visible ?? false,
         puntoLaser: c.userData.puntoLaser?.visible ?? false,
         linea: c.userData.linea?.visible ?? false,
         punto: c.userData.punto?.visible ?? false
       };
+      if (c.userData.arma) c.userData.arma.visible = false;
+      if (held) held.visible = false;
       if (c.userData.laser) c.userData.laser.visible = false;
       if (c.userData.puntoLaser) c.userData.puntoLaser.visible = false;
       if (c.userData.linea) c.userData.linea.visible = false;
@@ -1405,24 +1435,33 @@ export function createWeaponSystem(session, { sfx, juego }) {
     const prevRT = renderer.getRenderTarget();
     const prevCol = renderer.getClearColor(new THREE.Color());
     const prevAlpha = renderer.getClearAlpha();
-    renderer.xr.enabled = false;
-    renderer.setRenderTarget(scopeRT);
-    renderer.setClearColor(useRealVideo ? 0x000000 : 0x12151c, useRealVideo ? 0 : 1);
-    renderer.clear();
-    renderer.render(escena, scopeCam);
-    renderer.xr.enabled = prevXR;
-    renderer.setRenderTarget(prevRT);
-    renderer.setClearColor(prevCol, prevAlpha);
-    for (const s of savedCtrlVis) {
-      if (s.c.userData.laser) s.c.userData.laser.visible = s.laser;
-      if (s.c.userData.puntoLaser) s.c.userData.puntoLaser.visible = s.puntoLaser;
-      if (s.c.userData.linea) s.c.userData.linea.visible = s.linea;
-      if (s.c.userData.punto) s.c.userData.punto.visible = s.punto;
+    try {
+      renderer.xr.enabled = false;
+      renderer.setRenderTarget(scopeRT);
+      renderer.setClearColor(useRealVideo || isPassthrough ? 0x000000 : 0x12151c, useRealVideo || isPassthrough ? 0 : 1);
+      renderer.clear();
+      renderer.render(escena, scopeCam);
+    } finally {
+      renderer.xr.enabled = prevXR;
+      renderer.setRenderTarget(prevRT);
+      renderer.setClearColor(prevCol, prevAlpha);
+      for (const s of savedCtrlVis) {
+        if (s.c.userData.arma) s.c.userData.arma.visible = s.arma;
+        if (s.held) s.held.visible = s.heldVis;
+        if (s.c.userData.laser) s.c.userData.laser.visible = s.laser;
+        if (s.c.userData.puntoLaser) s.c.userData.puntoLaser.visible = s.puntoLaser;
+        if (s.c.userData.linea) s.c.userData.linea.visible = s.linea;
+        if (s.c.userData.punto) s.c.userData.punto.visible = s.punto;
+      }
+      if (handsGrp) handsGrp.visible = prevHandsGrpVis;
+      handGunHolder.visible = prevHandGunVis;
+      handBatMesh.visible = prevHandBatVis;
+      if (handHeldMesh.left.mesh) handHeldMesh.left.mesh.visible = prevHandHeldL;
+      if (handHeldMesh.right.mesh) handHeldMesh.right.mesh.visible = prevHandHeldR;
+      labelPanel.visible = prevLabelVis;
+      lensMesh.visible = true;
+      reticleMesh.visible = true;
     }
-    if (mainArma) mainArma.visible = prevArmaVis;
-    labelPanel.visible = prevLabelVis;
-    lensMesh.visible = true;
-    reticleMesh.visible = true;
   }
 
   return {
