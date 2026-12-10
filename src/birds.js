@@ -132,25 +132,67 @@ export const FX_CYCLE = ['plumas', 'confeti', 'puf', 'chispas'];
 
 export function createEffects(parentGroup) {
   const items = [];
+  const meshPools = new Map(); // geo -> Mesh[]
+  const cartelPool = [];
   const rand = (a, b) => a + Math.random() * (b - a);
   const randDir = () => new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize();
 
+  function acquireMesh(geo, color, opaca, aditivo) {
+    let pool = meshPools.get(geo);
+    if (!pool) {
+      pool = [];
+      meshPools.set(geo, pool);
+    }
+    let m = pool.pop();
+    if (!m) {
+      m = new THREE.Mesh(
+        geo,
+        new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: opaca,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: aditivo ? THREE.AdditiveBlending : THREE.NormalBlending
+        })
+      );
+    } else {
+      m.material.color.setHex(color);
+      m.material.opacity = opaca;
+      m.material.blending = aditivo ? THREE.AdditiveBlending : THREE.NormalBlending;
+    }
+    m.visible = true;
+    m.scale.set(1, 1, 1);
+    return m;
+  }
+
+  function releaseItem(p) {
+    p.m.visible = false;
+    parentGroup.remove(p.m);
+    if (p.cartel) {
+      if (cartelPool.length < 16) cartelPool.push(p.m);
+      else {
+        p.m.material.map?.dispose?.();
+        p.m.material.dispose();
+        p.m.geometry.dispose();
+      }
+    } else if (p.geo) {
+      let pool = meshPools.get(p.geo);
+      if (!pool) {
+        pool = [];
+        meshPools.set(p.geo, pool);
+      }
+      if (pool.length < 96) pool.push(p.m);
+      else p.m.material.dispose();
+    }
+  }
+
   function spawn(geo, color, pos, { vel, gravedad = 0, freno = 0, vida = 1, gira = 0, crece = 0, opaca = 1, aditivo = false, vaiven = 0 }) {
-    const m = new THREE.Mesh(
-      geo,
-      new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity: opaca,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-        blending: aditivo ? THREE.AdditiveBlending : THREE.NormalBlending
-      })
-    );
+    const m = acquireMesh(geo, color, opaca, aditivo);
     m.position.copy(pos);
     m.rotation.set(rand(0, 6), rand(0, 6), rand(0, 6));
     parentGroup.add(m);
-    items.push({ m, vel, gravedad, freno, vida, t: 0, gira, crece, opaca, vaiven, fase: rand(0, 6) });
+    items.push({ m, geo, vel, gravedad, freno, vida, t: 0, gira, crece, opaca, vaiven, fase: rand(0, 6) });
   }
 
   function estallar(kind, pos) {
@@ -230,19 +272,17 @@ export function createEffects(parentGroup) {
   }
 
   function tiro(from, to, color = 0xfff0c8) {
-    const m = new THREE.Mesh(
-      fxGeos.tiro,
-      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false })
-    );
+    const m = acquireMesh(fxGeos.tiro, color, 0.95, true);
+    m.rotation.set(0, 0, 0);
     m.position.copy(from);
     m.lookAt(parentGroup.localToWorld(to.clone()));
     m.scale.set(1.6, 1.6, from.distanceTo(to));
     parentGroup.add(m);
-    items.push({ m, vel: new THREE.Vector3(), vida: 0.12, t: 0, gravedad: 0, freno: 0, gira: 0, crece: 0, opaca: 0.95, vaiven: 0 });
+    items.push({ m, geo: fxGeos.tiro, vel: new THREE.Vector3(), vida: 0.12, t: 0, gravedad: 0, freno: 0, gira: 0, crece: 0, opaca: 0.95, vaiven: 0 });
   }
 
   function texto(label, pos, color = PALETTE.acento, lookTarget) {
-    const m = createPanel(0.16, 0.07, (ctx, w, h) => {
+    const paint = (ctx, w, h) => {
       ctx.lineWidth = 10;
       ctx.strokeStyle = 'rgba(0,0,0,0.75)';
       ctx.font = `900 ${0.05 * PX_PER_M}px system-ui, sans-serif`;
@@ -250,8 +290,18 @@ export function createEffects(parentGroup) {
       ctx.textBaseline = 'middle';
       ctx.strokeText(label, w / 2, h / 2);
       drawText(ctx, label, w / 2, h / 2, 0.05 * PX_PER_M, color, { peso: 900 });
-    });
-    m.material.depthWrite = false;
+    };
+    let m = cartelPool.pop();
+    if (!m) {
+      m = createPanel(0.16, 0.07, paint);
+      m.material.depthWrite = false;
+    } else {
+      m.userData.repintar(paint);
+    }
+    m.visible = true;
+    m.scale.set(1, 1, 1);
+    m.material.opacity = 1;
+    m.rotation.set(0, 0, 0);
     m.position.copy(pos);
     if (lookTarget) m.lookAt(lookTarget);
     parentGroup.add(m);
@@ -264,12 +314,7 @@ export function createEffects(parentGroup) {
       p.t += dt;
       const k = p.t / p.vida;
       if (k >= 1) {
-        parentGroup.remove(p.m);
-        p.m.material.dispose();
-        if (p.cartel) {
-          p.m.material.map.dispose();
-          p.m.geometry.dispose();
-        }
+        releaseItem(p);
         items.splice(i, 1);
         continue;
       }
@@ -287,11 +332,18 @@ export function createEffects(parentGroup) {
   }
 
   function vaciar() {
-    for (const p of items) {
-      parentGroup.remove(p.m);
-      p.m.material.dispose();
-    }
+    for (const p of items) releaseItem(p);
     items.length = 0;
+    for (const pool of meshPools.values()) {
+      for (const m of pool) m.material.dispose();
+      pool.length = 0;
+    }
+    for (const m of cartelPool) {
+      m.material.map?.dispose?.();
+      m.material.dispose();
+      m.geometry.dispose();
+    }
+    cartelPool.length = 0;
   }
 
   return { estallar, tiro, texto, cada, vaciar };

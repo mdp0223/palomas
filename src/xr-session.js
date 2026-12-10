@@ -26,15 +26,23 @@ export async function detectXRMode() {
 export function createXRSession({ modo, tipo, extras = [], espacio = 'local', sinGrilla = false, alSalir }) {
   const optFeatures = [
     'hand-tracking',
+    'layers',
     ...(espacio === 'local' ? [] : [espacio]),
-    ...(tipo === 'immersive-ar' ? ['light-estimation'] : []),
+    ...(tipo === 'immersive-ar' ? ['light-estimation', 'plane-detection', 'mesh-detection', 'depth-sensing'] : []),
     ...extras
   ];
+  const sessionInit = {
+    optionalFeatures: [...new Set(optFeatures)]
+  };
+  if (tipo === 'immersive-ar') {
+    sessionInit.depthSensing = {
+      usagePreference: ['cpu-optimized', 'gpu-optimized'],
+      dataFormatPreference: ['luminance-alpha', 'float32']
+    };
+  }
   const sessionPromise =
     modo === 'xr'
-      ? navigator.xr.requestSession(tipo, {
-          optionalFeatures: [...new Set(optFeatures)]
-        })
+      ? navigator.xr.requestSession(tipo, sessionInit)
       : null;
 
   const container = document.createElement('div');
@@ -57,7 +65,8 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
   camera.position.set(0, 1.75, 0.55);
   camera.lookAt(0, 1.2, -0.5);
 
-  scene.add(new THREE.HemisphereLight(0xdff0ff, 0x6b6052, 1.35));
+  const hemiLight = new THREE.HemisphereLight(0xdff0ff, 0x6b6052, 1.35);
+  scene.add(hemiLight);
   const dirLight = new THREE.DirectionalLight(0xfff4dd, 2.0);
   dirLight.position.set(10, 18, 12);
   dirLight.castShadow = true;
@@ -71,6 +80,22 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
   dirLight.shadow.bias = -0.0008;
   dirLight.shadow.normalBias = 0.025;
   scene.add(dirLight);
+
+  let studioEnvTex = null;
+  if (typeof THREE.PMREMGenerator === 'function') {
+    try {
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const envScene = new THREE.Scene();
+      envScene.background = new THREE.Color(0xb8cee8);
+      envScene.add(new THREE.HemisphereLight(0xffffff, 0x5c5346, 1.3));
+      const k = new THREE.DirectionalLight(0xfff1d6, 1.7);
+      k.position.set(5, 8, 5);
+      envScene.add(k);
+      studioEnvTex = pmrem.fromScene(envScene, 0.04).texture;
+      pmrem.dispose();
+      if (tipo !== 'immersive-ar') scene.environment = studioEnvTex;
+    } catch {}
+  }
 
   const world = new THREE.Group();
   scene.add(world);
@@ -173,6 +198,7 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
       handleRelease(ctrl.userData.estado);
     });
     ctrl.addEventListener('selectstart', () => {
+      if (ctrl.userData.fuente?.hand || api.xrKit?.menu?.isOpen) return;
       raycaster.setFromXRController(ctrl);
       const hit = pickHit();
       if (api.alApretar && !(hit && hit.object.userData.esBoton) && api.alApretar(ctrl, hit) === true) {
@@ -182,6 +208,7 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
       handlePress(ctrl.userData.fuente, ctrl.userData.estado);
     });
     ctrl.addEventListener('selectend', () => {
+      if (ctrl.userData.fuente?.hand) return;
       if (ctrl.userData.estado.delJuego) {
         ctrl.userData.estado.delJuego = false;
         api.alSoltar?.(ctrl);
@@ -190,9 +217,11 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
       handleRelease(ctrl.userData.estado);
     });
     ctrl.addEventListener('squeezestart', () => {
+      if (ctrl.userData.fuente?.hand || api.xrKit?.menu?.isOpen) return;
       api.alAgarrar?.(ctrl);
     });
     ctrl.addEventListener('squeezeend', () => {
+      if (ctrl.userData.fuente?.hand) return;
       api.alSoltarAgarre?.(ctrl);
     });
 
@@ -233,6 +262,8 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
   const tmpQuat = new THREE.Quaternion();
   const tmpPos = new THREE.Vector3();
   const tmpDir = new THREE.Vector3();
+  const handPokeLocal = new THREE.Vector3();
+  const handPokeLatch = { left: null, right: null };
   let hovered = new Set();
   let lastT = 0;
 
@@ -266,16 +297,21 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
       }
     }
 
+    const refSpace = renderer.xr.isPresenting ? renderer.xr.getReferenceSpace() : null;
+    const xrState = api.xrKit?.update?.(xrFrame, refSpace, dt, controllers);
+
     for (let i = ticks.length - 1; i >= 0; i--) {
       if (ticks[i](now, dt, xrFrame) === true) ticks.splice(i, 1);
     }
 
     const nextHover = new Set();
     if (renderer.xr.isPresenting) {
+      const menuOpen = Boolean(xrState?.menuState?.open);
       for (const ctrl of controllers) {
         const { linea, punto, fuente } = ctrl.userData;
-        linea.visible = Boolean(fuente);
-        if (!fuente) {
+        const isCtrl = Boolean(fuente && !fuente.hand);
+        linea.visible = isCtrl && !menuOpen;
+        if (!isCtrl || menuOpen) {
           punto.visible = false;
           continue;
         }
@@ -289,6 +325,55 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
           nextHover.add(hit.object);
         } else {
           linea.scale.z = 1.5;
+        }
+      }
+
+      // Tracked Hand UI poke + pinch-ray on 3D buttons (when Universal Menu isn't open)
+      const xrHands = api.xrKit?.hands;
+      if (xrHands && !menuOpen) {
+        const uiButtons = touchables.filter((o) => o.userData?.esBoton && isVisibleChain(o));
+        for (const side of ['left', 'right']) {
+          const h = xrHands[side];
+          if (!h?.active) {
+            handPokeLatch[side] = null;
+            continue;
+          }
+          let pokedBtn = null;
+          for (const btn of uiButtons) {
+            handPokeLocal.copy(h.indexTipPos);
+            btn.worldToLocal(handPokeLocal);
+            const hw = (btn.geometry.parameters?.width || 0.2) * 0.54;
+            const hh = (btn.geometry.parameters?.height || 0.06) * 0.6;
+            if (Math.abs(handPokeLocal.x) <= hw && Math.abs(handPokeLocal.y) <= hh) {
+              if (handPokeLocal.z > -0.04 && handPokeLocal.z < 0.14) {
+                xrHands.setPokeProximity(side, 1 - Math.max(0, handPokeLocal.z) / 0.14);
+              }
+              if (handPokeLocal.z > -0.028 && handPokeLocal.z < 0.028) {
+                pokedBtn = btn;
+                nextHover.add(btn);
+                if (handPokeLatch[side] !== btn) {
+                  handPokeLatch[side] = btn;
+                  api.xrKit?.audio?.playUi?.('poke', h.indexTipPos);
+                  btn.userData.toque?.abajo?.({ hand: true, handedness: side }, { point: h.indexTipPos.clone(), object: btn });
+                }
+                break;
+              }
+            }
+          }
+          if (!pokedBtn) handPokeLatch[side] = null;
+
+          if (!pokedBtn && !h.gripping && uiButtons.length) {
+            raycaster.ray.copy(h.aimRay);
+            const hit = pickHit();
+            if (hit && hit.object.userData?.esBoton) {
+              nextHover.add(hit.object);
+              xrHands.setRayHit(side, hit.distance, hit.point);
+              if (h.pinchJustStarted) {
+                api.xrKit?.audio?.playUi?.('click', hit.point);
+                hit.object.userData.toque?.abajo?.({ hand: true, handedness: side }, hit);
+              }
+            }
+          }
         }
       }
     } else if (pointer.ndc) {
@@ -317,6 +402,9 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
     if (closed) return;
     closed = true;
     api.alCerrar?.();
+    api.xrKit?.onSessionEnd?.();
+    api.xrKit?.dispose?.();
+    studioEnvTex?.dispose?.();
     renderer.setAnimationLoop(null);
     window.removeEventListener('resize', onResize);
     disposeTree(scene);
@@ -336,6 +424,10 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
     escena: scene,
     camara: camera,
     mundo: world,
+    hemiLight,
+    sun: dirLight,
+    xrKit: null,
+    xrKitReady: null,
     controles: controllers,
     espacio: modo === 'plano' ? 'local-floor' : 'local',
     tocable,
@@ -387,6 +479,38 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
     alSoltarAgarre: null
   };
 
+  api.xrKitReady = (async () => {
+    try {
+      const kitMod = await import(/* @vite-ignore */ '/shared/xr-kit.js');
+      if (closed) return null;
+      api.xrKit = kitMod.createSharedXRExperience(THREE, {
+        renderer,
+        scene,
+        camera,
+        gameId: 'palomas',
+        gameTitle: '¡Fuera palomas!',
+        environment: 'plaza',
+        handTheme: 'emerald',
+        directionalLight: dirLight,
+        hemisphereLight: hemiLight,
+        floorY: 0,
+        enableLocomotion: false,
+        onExitToHub: () => {
+          const s = xrSession;
+          if (s) s.end().catch(() => {}).finally(() => { window.location.href = '/'; });
+          else window.location.href = '/';
+        }
+      });
+      if (xrSession) {
+        await api.xrKit.onSessionStart(xrSession, tipo === 'immersive-ar');
+      }
+      return api.xrKit;
+    } catch (err) {
+      console.warn('[palomas] Sin XR Kit compartido:', err?.message || err);
+      return null;
+    }
+  })();
+
   if (modo === 'plano') {
     if (!sinGrilla) scene.background = new THREE.Color(0x24221e);
     renderer.setAnimationLoop(frameLoop);
@@ -426,6 +550,7 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
       if (typeof renderer.xr.setFoveation === 'function') {
         renderer.xr.setFoveation(1);
       }
+      await api.xrKit?.onSessionStart?.(xrSession, tipo === 'immersive-ar');
       xrSession.addEventListener('end', () => {
         xrSession = null;
         xrLightProbe = null;

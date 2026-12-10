@@ -69,11 +69,15 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
   mundo.add(floorGroup);
 
   let plazaEnv = null;
+  const plazaColliders = [];
   if (!session.hayPassthrough()) {
     const aniso = Math.min(4, session.renderer.capabilities.getMaxAnisotropy());
     plazaEnv = buildIllustratedPlazaEnvironment(floorGroup, session.escena, aniso);
     session.escena.background = new THREE.Color(plazaEnv.bgHex);
     session.escena.fog = new THREE.Fog(plazaEnv.fogHex, 28, 210);
+    plazaEnv.envGroup.traverse((o) => {
+      if (o.isMesh) plazaColliders.push(o);
+    });
   }
 
   let loadedSharedMap = null;
@@ -123,7 +127,15 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
       aves: () => birds,
       golpearAve: (bird, src, pos, tag) => hitBird(bird, src, pos, tag),
       piso: () => floorGroup.getWorldPosition(new THREE.Vector3()).y,
-      tiro: (a, b) => fx.tiro(floorGroup.worldToLocal(a.clone()), floorGroup.worldToLocal(b.clone())),
+      colisionadores: () => [
+        ...(loadedSharedMap?.colliderMeshes || []),
+        ...(plazaEnv?.envGroup?.visible ? plazaColliders : [])
+      ],
+      tiro: (a, b) => {
+        fx.tiro(floorGroup.worldToLocal(a.clone()), floorGroup.worldToLocal(b.clone()));
+        session.xrKit?.audio?.playGunshot?.('pistol', a);
+        spookBirdsNear(b, 5.2);
+      },
       explotar: (pos, src) => explodeGrenade(pos, src),
       laser: datos.laser !== false,
       guardarLaser: (v) => {
@@ -133,10 +145,25 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
     }
   });
 
+  const tmpSpookPos = new THREE.Vector3();
+  function spookBirdsNear(worldPos, radius = 4.5) {
+    if (phase !== 'jugando' || !worldPos) return;
+    for (const b of birds) {
+      if (b.fase !== 'posada' && b.fase !== 'llega') continue;
+      b.caja.getWorldPosition(tmpSpookPos);
+      if (tmpSpookPos.distanceTo(worldPos) <= radius) {
+        flyAway(b, true);
+        session.xrKit?.audio?.playBird?.('spook', tmpSpookPos);
+      }
+    }
+  }
+
   function explodeGrenade(worldPos, source) {
     if (phase !== 'jugando') return;
     fx.estallar('fuegos', floorGroup.worldToLocal(worldPos.clone()));
     sfx.efecto('fuegos');
+    session.xrKit?.audio?.playGunshot?.('bazooka', worldPos);
+    spookBirdsNear(worldPos, 8.5);
     for (const b of [...birds]) {
       const p = b.caja.getWorldPosition(new THREE.Vector3());
       if (p.distanceTo(worldPos) < 1.2 && b.fase !== 'mareado') hitBird(b, source, p);
@@ -511,6 +538,7 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
     if (bird.chico) {
       match.pajarito();
       sfx.ay();
+      session.xrKit?.audio?.playBird?.('hit', worldPoint);
       vibrar(source, 1, 350);
       fx.texto('¡No!', localCenter.clone().add(new THREE.Vector3(0, 0.12, 0)), PALETTE.mal, viewerWorld);
       quitar(bird.caja);
@@ -536,8 +564,10 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
       viewerWorld
     );
     sfx.efecto(effect);
+    session.xrKit?.audio?.playBird?.('hit', worldPoint);
     vibrar(source, 0.75, 75);
     removeBird(bird);
+    spookBirdsNear(worldPoint, 4.2);
 
     if (prevCount < match.datos.meta && match.datos.palomas >= match.datos.meta) {
       sfx.meta();
@@ -555,7 +585,10 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
     if (ctrl) {
       const orig = ctrl.getWorldPosition(new THREE.Vector3());
       const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(ctrl.getWorldQuaternion(new THREE.Quaternion()));
-      fx.tiro(floorGroup.worldToLocal(orig.clone()), floorGroup.worldToLocal(orig.addScaledVector(dir, 4)));
+      const endPt = orig.clone().addScaledVector(dir, 4);
+      fx.tiro(floorGroup.worldToLocal(orig.clone()), floorGroup.worldToLocal(endPt.clone()));
+      session.xrKit?.audio?.playGunshot?.('pistol', orig);
+      spookBirdsNear(endPt, 5.2);
     }
     updateHud();
   };
@@ -585,12 +618,16 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
         if (bird.picada) {
           flyAway(bird, true);
           sfx.aleteo();
+          session.xrKit?.audio?.playBird?.('flutter', bird.g.getWorldPosition(tmpSpookPos));
           return;
         }
         bird.fase = 'posada';
         bird.t = 0;
         setBirdFlying(bird.partes, false);
-        if (!bird.chico && Math.random() < 0.5) sfx.cucu();
+        if (!bird.chico && Math.random() < 0.5) {
+          sfx.cucu();
+          session.xrKit?.audio?.playBird?.('coo', bird.g.getWorldPosition(tmpSpookPos));
+        }
       }
     } else if (bird.fase === 'posada') {
       const onFloor = bird.hasta.y < 0.05;

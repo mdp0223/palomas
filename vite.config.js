@@ -56,7 +56,7 @@ export default defineConfig({
     outDir: 'dist',
     assetsDir: 'assets',
     rollupOptions: {
-      external: ['/shared/map-loader.js']
+      external: (id) => id.startsWith('/shared/')
     }
   }
 });

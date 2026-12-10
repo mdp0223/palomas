@@ -328,6 +328,85 @@ export function createWeaponSystem(session, { sfx, juego }) {
   const tmpAxis = new THREE.Vector3();
   const tmpSpinQuat = new THREE.Quaternion();
   const tmpMagnus = new THREE.Vector3();
+  const segRay = new THREE.Raycaster();
+  const segDir = new THREE.Vector3();
+  const segHitMatrix = new THREE.Matrix3();
+  const segHitNormal = new THREE.Vector3();
+
+  // Dedicated Hand-Tracking weapon/bat/held-item rig
+  const handRigGroup = new THREE.Group();
+  escena.add(handRigGroup);
+  const handBatMesh = buildWeaponMesh('bate', { offHand: false });
+  handBatMesh.visible = false;
+  handRigGroup.add(handBatMesh);
+  const handBatTracker = new BaseballBatTracker();
+  const handGunHolder = new THREE.Group();
+  escena.add(handGunHolder);
+  let handGunMesh = null;
+  let handGunType = '';
+  const handHeldMesh = {
+    left: { kind: null, mesh: null },
+    right: { kind: null, mesh: null }
+  };
+  const handAutoTimer = { left: 0, right: 0 };
+  const handRaycaster = new THREE.Raycaster();
+
+  function handSource(side) {
+    return { hand: true, handedness: side };
+  }
+
+  function clearHandHeld(side) {
+    const entry = handHeldMesh[side];
+    if (entry.mesh) {
+      entry.mesh.removeFromParent();
+      entry.mesh = null;
+    }
+    entry.kind = null;
+  }
+
+  function fireHandShot(side, origin, dir) {
+    const src = handSource(side);
+    const xrAudio = session.xrKit?.audio;
+
+    if (currentWeapon === 'escopeta') {
+      const hits = session
+        .objetos(juego.objetivo)
+        .map((item) => {
+          const p = item.obj.getWorldPosition(new THREE.Vector3());
+          return { id: item.id, p, a: dir.angleTo(p.clone().sub(origin)) };
+        })
+        .filter((x) => x.a < SHOTGUN_CONE)
+        .sort((a, b) => a.a - b.a)
+        .slice(0, 3);
+
+      for (let i = 0; i < 5; i++) {
+        const spread = dir
+          .clone()
+          .add(new THREE.Vector3((Math.random() - 0.5) * 0.12, (Math.random() - 0.5) * 0.12, (Math.random() - 0.5) * 0.12))
+          .normalize();
+        juego.tiro(origin, origin.clone().addScaledVector(spread, 5));
+      }
+      (sfx.escopeta || sfx.disparo)();
+      xrAudio?.playGunshot?.('shotgun', origin);
+      for (const h of hits) session.tocar(h.id, src, h.p);
+      return;
+    }
+
+    handRaycaster.ray.origin.copy(origin);
+    handRaycaster.ray.direction.copy(dir);
+    const items = session.objetos(juego.objetivo);
+    const hitMeshes = items.map((x) => x.obj);
+    const hits = handRaycaster.intersectObjects(hitMeshes, false);
+    (sfx.disparo)();
+    xrAudio?.playGunshot?.(currentWeapon === 'automatica' ? 'rifle' : 'pistol', origin);
+    if (hits.length > 0) {
+      const targetId = hits[0].object.userData?.toque?.id;
+      if (targetId) session.tocar(targetId, src, hits[0].point);
+    } else {
+      const endPt = origin.clone().addScaledVector(dir, 5);
+      juego.tiro(origin, endPt);
+    }
+  }
 
   const getMainCtrl = () =>
     controles.find((c) => c.userData.fuente && !c.userData.fuente.hand && c.userData.fuente.handedness === 'right') ||
@@ -713,6 +792,7 @@ export function createWeaponSystem(session, { sfx, juego }) {
     const mainCtrl = getMainCtrl();
     const mainSrc = mainCtrl?.userData.fuente;
     const floorY = juego.piso();
+    const worldColliders = juego.colisionadores?.() || [];
     let anyArcShown = false;
     let mainLookingInScope = false;
 
@@ -834,7 +914,7 @@ export function createWeaponSystem(session, { sfx, juego }) {
       if (isCtrl && isMain && !inMenuOrPause && !isMeleeOrThrow && renderer.xr.isPresenting) {
         renderer.xr.getCamera().matrixWorld.decompose(headPos, headQuat, headScale);
         ctrl.getWorldPosition(tmpPos);
-        lookingInScope = tmpPos.distanceTo(headPos) < 0.32;
+        lookingInScope = tmpPos.distanceTo(headPos) < 0.42;
         mainLookingInScope = lookingInScope;
       }
       const showLaser =
@@ -866,7 +946,140 @@ export function createWeaponSystem(session, { sfx, juego }) {
 
     if (!anyArcShown) arcPreview.hide();
 
-    // Update flying physics grenades (gravity + floor bounce + detonation)
+    // Hand-Tracking Gameplay Integration (shooting, throwing tomatoes/grenades, bat swings, weapon cycling)
+    const xrHands = session.xrKit?.hands;
+    const menuOpen = Boolean(session.xrKit?.menu?.isOpen);
+    let handBatActive = false;
+    let handMainGunActive = false;
+
+    if (xrHands && xrHands.isUsingHands() && juego.puedeTirar() && !menuOpen) {
+      const domSide = xrHands.right.active ? 'right' : xrHands.left.active ? 'left' : null;
+      const offSide = domSide === 'right' && xrHands.left.active ? 'left' : domSide === 'left' && xrHands.right.active ? 'right' : null;
+
+      if (xrHands.left.active && xrHands.left.middlePinchJustStarted) {
+        cycleWeapon();
+      }
+
+      if (currentWeapon === 'bate' && domSide) {
+        const dh = xrHands[domSide];
+        handBatActive = true;
+        handBatMesh.visible = true;
+        handRigGroup.position.copy(dh.palmPos);
+        handRigGroup.quaternion.copy(dh.wristQuat);
+        handRigGroup.updateMatrixWorld(true);
+        handBatMesh.userData.handleMarker.getWorldPosition(tmpHandle);
+        handBatMesh.userData.tipMarker.getWorldPosition(tmpTip);
+        handBatTracker.sample(tmpHandle, tmpTip, nowSec);
+
+        // Self-toss tomato into strike zone with off-hand pinch OR dominant middle-pinch
+        const oh = offSide ? xrHands[offSide] : null;
+        if ((oh && oh.pinchJustStarted) || (!oh && dh.middlePinchJustStarted)) {
+          renderer.xr.getCamera().matrixWorld.decompose(headPos, headQuat, headScale);
+          const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(headQuat);
+          fwd.y = 0;
+          if (fwd.lengthSq() < 0.01) fwd.set(0, 0, -1);
+          fwd.normalize();
+          const origin = oh ? oh.palmPos.clone() : dh.palmPos.clone().addScaledVector(fwd, 0.35);
+          const vel = new THREE.Vector3(fwd.x * 0.4, 3.6, fwd.z * 0.4);
+          spawnAirborneTomato(origin, vel, new THREE.Vector3(3, 1, -2), handSource(offSide || domSide), { batCooldown: 0.08 });
+          session.xrKit?.audio?.playUi?.('click', origin);
+        }
+      } else {
+        handBatMesh.visible = false;
+        handBatTracker.reset();
+      }
+
+      // Tomato or Grenade throwing with bare hands (grip fist or pinch grab, release to throw!)
+      for (const side of ['left', 'right']) {
+        const h = xrHands[side];
+        if (!h?.active) {
+          clearHandHeld(side);
+          continue;
+        }
+        const isTomatoMode = currentWeapon === 'tomates' || (currentWeapon === 'bate' && side === offSide);
+        const wantGrenade = !isTomatoMode && grenadesUnlocked && juego.granadas() > 0 && h.gripping;
+        const wantTomato = isTomatoMode && (h.gripping || h.pinching);
+
+        if ((wantTomato || wantGrenade) && !handHeldMesh[side].kind) {
+          const kind = wantGrenade ? 'grenade' : 'tomato';
+          handHeldMesh[side].kind = kind;
+          handHeldMesh[side].mesh = kind === 'grenade' ? buildGrenadeMesh() : buildTomatoMesh();
+          escena.add(handHeldMesh[side].mesh);
+          session.xrKit?.audio?.playUi?.('click', h.palmPos);
+        } else if (handHeldMesh[side].kind) {
+          const activeKind = handHeldMesh[side].kind;
+          const stillHolding = activeKind === 'grenade' ? h.gripping : (h.gripping || h.pinching);
+          if (stillHolding) {
+            handHeldMesh[side].mesh.position.copy(h.palmPos);
+            handHeldMesh[side].mesh.quaternion.copy(h.palmQuat);
+          } else {
+            const vel = h.getThrowVelocity();
+            if (vel.length() < 1.3) {
+              vel.copy(h.aimDir).multiplyScalar(7.5);
+              vel.y += 1.6;
+            }
+            if (activeKind === 'grenade' && juego.usarGranada()) {
+              const gm = buildGrenadeMesh();
+              gm.position.copy(h.palmPos);
+              escena.add(gm);
+              flyingGrenades.push({ m: gm, prevPos: h.palmPos.clone(), v: vel, omega: h.angularVelocity.clone(), t: 0, bounces: 0, fuente: handSource(side) });
+            } else if (activeKind === 'tomato') {
+              spawnAirborneTomato(h.palmPos.clone(), vel, h.angularVelocity.clone(), handSource(side));
+            }
+            session.xrKit?.audio?.playWhoosh?.(h.palmPos, 1.2);
+            clearHandHeld(side);
+          }
+        }
+      }
+
+      // Guns with bare hands (dominant hand pose + pinch/finger-gun to fire)
+      const isHandGun = currentWeapon !== 'tomates' && currentWeapon !== 'bate' && domSide;
+      if (isHandGun) {
+        const dh = xrHands[domSide];
+        handMainGunActive = true;
+        if (!handGunMesh || handGunType !== currentWeapon) {
+          if (handGunMesh) {
+            if (scopeRig.parent && (scopeRig.parent === handGunMesh || scopeRig.parent.parent === handGunMesh)) {
+              scopeRig.removeFromParent();
+            }
+            handGunMesh.removeFromParent();
+            disposeTree(handGunMesh);
+          }
+          handGunMesh = buildWeaponMesh(currentWeapon, { offHand: false });
+          handGunType = currentWeapon;
+          handGunHolder.add(handGunMesh);
+        }
+        handGunHolder.visible = true;
+        handGunHolder.position.copy(dh.wristPos);
+        handGunHolder.quaternion.copy(dh.wristQuat);
+        renderer.xr.getCamera().matrixWorld.decompose(headPos, headQuat, headScale);
+        if (dh.wristPos.distanceTo(headPos) < 0.42) mainLookingInScope = true;
+
+        if (currentWeapon === 'automatica') {
+          if (dh.pinching || dh.fingerGunFire) {
+            handAutoTimer[domSide] -= dt;
+            if (handAutoTimer[domSide] <= 0) {
+              handAutoTimer[domSide] = AUTO_INTERVAL;
+              fireHandShot(domSide, dh.aimOrigin, dh.aimDir);
+            }
+          } else {
+            handAutoTimer[domSide] = 0;
+          }
+        } else if (dh.pinchJustStarted || dh.fingerGunFire) {
+          fireHandShot(domSide, dh.aimOrigin, dh.aimDir);
+        }
+      } else if (handGunHolder) {
+        handGunHolder.visible = false;
+      }
+    } else {
+      handBatMesh.visible = false;
+      handBatTracker.reset();
+      handGunHolder.visible = false;
+      clearHandHeld('left');
+      clearHandHeld('right');
+    }
+
+    // Update flying physics grenades (gravity + floor/3D collider bounce + detonation)
     for (let i = flyingGrenades.length - 1; i >= 0; i--) {
       const gr = flyingGrenades[i];
       gr.t += dt;
@@ -876,15 +1089,37 @@ export function createWeaponSystem(session, { sfx, juego }) {
       gr.m.rotation.x += (gr.omega?.x || 7) * dt;
       gr.m.rotation.y += (gr.omega?.y || 3) * dt;
 
-      const hitFloor = floorY !== null && gr.m.position.y < floorY + 0.045;
+      let colliderHit = null;
+      if (worldColliders.length) {
+        segDir.subVectors(gr.m.position, gr.prevPos);
+        const segLen = segDir.length();
+        if (segLen > 0.002) {
+          segRay.set(gr.prevPos, segDir.divideScalar(segLen));
+          segRay.far = segLen + 0.045;
+          const cHits = segRay.intersectObjects(worldColliders, false);
+          if (cHits.length) colliderHit = cHits[0];
+        }
+      }
+
+      const hitFloor = (floorY !== null && gr.m.position.y < floorY + 0.045) || Boolean(colliderHit);
       const hitBirdDirect = hitTargetsAlongSegment(gr.prevPos, gr.m.position, 0.28, gr.fuente);
-      if (hitFloor && gr.bounces === 0 && gr.v.y < -1.8) {
-        gr.m.position.y = floorY + 0.045;
-        gr.v.y = -gr.v.y * 0.34;
-        gr.v.x *= 0.6;
-        gr.v.z *= 0.6;
+      if (hitFloor && gr.bounces === 0) {
+        if (colliderHit?.face) {
+          segHitMatrix.getNormalMatrix(colliderHit.object.matrixWorld);
+          segHitNormal.copy(colliderHit.face.normal).applyMatrix3(segHitMatrix).normalize();
+          gr.m.position.copy(colliderHit.point).addScaledVector(segHitNormal, 0.05);
+          const vn = gr.v.dot(segHitNormal);
+          if (vn < 0) gr.v.addScaledVector(segHitNormal, -1.35 * vn);
+          gr.v.multiplyScalar(0.65);
+        } else {
+          gr.m.position.y = floorY + 0.045;
+          gr.v.y = Math.abs(gr.v.y) * 0.34;
+          gr.v.x *= 0.6;
+          gr.v.z *= 0.6;
+        }
         gr.bounces = 1;
         sfx.toque();
+        session.xrKit?.audio?.playImpact?.('metal', gr.m.position, 0.6);
         continue;
       }
       if (hitBirdDirect || gr.t > 1.35 || (hitFloor && gr.bounces >= 1)) {
@@ -896,7 +1131,7 @@ export function createWeaponSystem(session, { sfx, juego }) {
 
     // Update flying physics tomatoes: gravity + subtle air drag + real Magnus spin lift + true 3D bat collision!
     const mainSt = mainCtrl ? getCtrlState(mainCtrl) : null;
-    const batActive = Boolean(
+    const ctrlBatActive = Boolean(
       mainCtrl &&
         mainSrc &&
         !mainSrc.hand &&
@@ -904,6 +1139,9 @@ export function createWeaponSystem(session, { sfx, juego }) {
         mainSt?.batTracker?.hasPrev &&
         juego.puedeTirar()
     );
+    const activeBatTracker = handBatActive && handBatTracker.hasPrev ? handBatTracker : ctrlBatActive ? mainSt.batTracker : null;
+    const activeBatSource = handBatActive ? handSource('right') : mainSrc;
+    const batActive = Boolean(activeBatTracker);
 
     for (let i = flyingTomatoes.length - 1; i >= 0; i--) {
       const tm = flyingTomatoes[i];
@@ -935,7 +1173,7 @@ export function createWeaponSystem(session, { sfx, juego }) {
 
       // Swept rigid-body bat-tomato collision (works from gentle bunts/juggles up to crushing swings!)
       if (batActive && tm.batCooldown <= 0) {
-        const hit = mainSt.batTracker.testSweptCollision(tm.prevPos, tm.m.position, TOMATO_RADIUS, {
+        const hit = activeBatTracker.testSweptCollision(tm.prevPos, tm.m.position, TOMATO_RADIUS, {
           extraPad: 0.024,
           subSteps: 10
         });
@@ -954,10 +1192,11 @@ export function createWeaponSystem(session, { sfx, juego }) {
             tm.batted = true;
             tm.batCooldown = 0.14;
             tm.t = 0;
-            tm.fuente = mainSrc;
+            tm.fuente = activeBatSource;
 
             sfx.bateGolpe?.(res.sweetSpot, res.impact01);
-            vibrar?.(mainSrc, 0.14 + res.impact01 * 0.82, Math.round(22 + res.impact01 * 88));
+            session.xrKit?.audio?.playImpact?.('wood', impactPos, Math.max(0.4, res.impact01));
+            vibrar?.(activeBatSource, 0.14 + res.impact01 * 0.82, Math.round(22 + res.impact01 * 88));
           }
         }
       }
@@ -970,14 +1209,30 @@ export function createWeaponSystem(session, { sfx, juego }) {
         tm.batted ? '⚾🍅 ¡BATEADO!' : '🍅 ¡SPLAT!',
         () => {
           sfx.tomateSplat?.();
+          session.xrKit?.audio?.playImpact?.('splat', tm.m.position, 0.85);
           spawnTomatoSplash(tm.m.position, 12);
         }
       );
-      const hitFloor = floorY !== null && tm.m.position.y < floorY + TOMATO_RADIUS;
+
+      let tomatoColliderHit = null;
+      if (!hit && worldColliders.length) {
+        segDir.subVectors(tm.m.position, tm.prevPos);
+        const segLen = segDir.length();
+        if (segLen > 0.002) {
+          segRay.set(tm.prevPos, segDir.divideScalar(segLen));
+          segRay.far = segLen + TOMATO_RADIUS;
+          const cHits = segRay.intersectObjects(worldColliders, false);
+          if (cHits.length) tomatoColliderHit = cHits[0];
+        }
+      }
+
+      const hitFloor = (floorY !== null && tm.m.position.y < floorY + TOMATO_RADIUS) || Boolean(tomatoColliderHit);
       if (hit || hitFloor || tm.t > 5.0) {
         if (hitFloor && !hit) {
+          const splatPos = tomatoColliderHit ? tomatoColliderHit.point : tm.m.position;
           sfx.tomateSplat?.();
-          spawnTomatoSplash(tm.m.position, 7);
+          session.xrKit?.audio?.playImpact?.('splat', splatPos, 0.55);
+          spawnTomatoSplash(splatPos, 7);
         }
         tm.m.removeFromParent();
         flyingTomatoes.splice(i, 1);
@@ -990,13 +1245,14 @@ export function createWeaponSystem(session, { sfx, juego }) {
       for (const b of [...birds]) {
         if (b.fase === 'mareado') continue;
         b.caja.getWorldPosition(tmpTargetPos);
-        const hit = mainSt.batTracker.testSweptCollision(tmpTargetPos, tmpTargetPos, 0.22, { extraPad: 0.06, subSteps: 6 });
+        const hit = activeBatTracker.testSweptCollision(tmpTargetPos, tmpTargetPos, 0.22, { extraPad: 0.06, subSteps: 6 });
         if (hit && hit.batSpeed >= 1.5) {
           const sweet = hit.sweetSpot && hit.batSpeed >= 4.2;
           const impact01 = THREE.MathUtils.clamp((hit.batSpeed - 1.3) / 9, 0.25, 1);
           sfx.bateGolpe?.(sweet, impact01);
-          vibrar?.(mainSrc, 0.32 + impact01 * 0.62, Math.round(40 + impact01 * 65));
-          juego.golpearAve?.(b, mainSrc, tmpTargetPos.clone(), sweet ? '⚾ ¡JONRÓN!' : '⚾ ¡Bate!');
+          session.xrKit?.audio?.playImpact?.('wood', tmpTargetPos, impact01);
+          vibrar?.(activeBatSource, 0.32 + impact01 * 0.62, Math.round(40 + impact01 * 65));
+          juego.golpearAve?.(b, activeBatSource, tmpTargetPos.clone(), sweet ? '⚾ ¡JONRÓN!' : '⚾ ¡Bate!');
         }
       }
     }
@@ -1055,8 +1311,9 @@ export function createWeaponSystem(session, { sfx, juego }) {
     }
 
     // Montar y renderizar la mira óptica directamente sobre el arma principal (estilo Ventana Roja)
-    const scopeHost = mainCtrl?.userData?.arma?.userData?.scopeAnchor;
-    const scopeActive = Boolean(juego.puedeTirar() && isGun && scopeHost && mainCtrl?.userData?.arma?.visible && renderer.xr.isPresenting);
+    const activeGunMesh = handMainGunActive ? handGunMesh : mainCtrl?.userData?.arma;
+    const scopeHost = activeGunMesh?.userData?.scopeAnchor;
+    const scopeActive = Boolean(juego.puedeTirar() && isGun && scopeHost && activeGunMesh?.visible && renderer.xr.isPresenting);
     scopeRig.visible = scopeActive;
     if (scopeActive && scopeRig.parent !== scopeHost) {
       scopeHost.add(scopeRig);
@@ -1065,6 +1322,15 @@ export function createWeaponSystem(session, { sfx, juego }) {
     }
 
     if (!scopeActive) {
+      lastScopeRealState.enCamara = false;
+      lastScopeRealState.zoom = 1;
+      return;
+    }
+
+    // Gate heavy offscreen scopeRT render strictly to when the player actually aims down sights!
+    if (!mainLookingInScope) {
+      lensMesh.visible = false;
+      reticleMesh.visible = true;
       lastScopeRealState.enCamara = false;
       lastScopeRealState.zoom = 1;
       return;
@@ -1180,6 +1446,11 @@ export function createWeaponSystem(session, { sfx, juego }) {
         c.userData.linea.material.opacity = 0.8;
       }
       labelPanel.removeFromParent();
+      if (handGunMesh) handGunMesh.removeFromParent();
+      handGunHolder.removeFromParent();
+      handRigGroup.removeFromParent();
+      clearHandHeld('left');
+      clearHandHeld('right');
       for (const gr of flyingGrenades) gr.m.removeFromParent();
       for (const tm of flyingTomatoes) tm.m.removeFromParent();
       for (const p of splatParticles) p.m.removeFromParent();
