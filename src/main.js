@@ -39,6 +39,7 @@ let menuOpen = true;
 const menuCamLightMonitor = createLightMonitor({ intervalMs: 1200, confirmCount: 2 });
 let menuLightTimer = null;
 let camVideoKeepAliveHost = null;
+let permApi = null;
 
 function ensureCamVideoInBody(video) {
   if (!video) return;
@@ -232,6 +233,8 @@ function renderMenu(errorBanner = '') {
             ? 'Para jugar con el visor abrí esta página en el navegador del Quest. En PC o celu podés jugar en ventana.'
             : 'Buscando visor WebXR…';
 
+  const backLink = el('a', { class: 'volver-hub', href: '/' }, '← Volver al índice');
+
   app.replaceChildren(
     el(
       'div',
@@ -239,7 +242,7 @@ function renderMenu(errorBanner = '') {
       el(
         'div',
         { class: 'barra-superior' },
-        el('a', { class: 'volver-hub', href: '/' }, '← Volver al índice'),
+        backLink,
         el('p', { class: 'version' }, VERSION_LABEL)
       ),
       errorBanner ? el('p', { class: 'error' }, errorBanner) : null,
@@ -513,6 +516,7 @@ function renderMenu(errorBanner = '') {
   } else {
     stopMenuLightLoop();
   }
+  permApi?.mountPermissionsButton?.({ gameId: 'palomas', gameTitle: '¡Fuera palomas!', anchorEl: backLink });
 }
 
 async function syncCamStream(stream) {
@@ -691,6 +695,13 @@ function launchVirtualMode(modo, requestedType = null) {
 let sharedMapApi = null;
 let activeSharedMapId = '';
 (async () => {
+  try {
+    permApi = await import(/* @vite-ignore */ '/shared/xr-permissions.js');
+    if (menuOpen) {
+      permApi.mountPermissionsButton?.({ gameId: 'palomas', gameTitle: '¡Fuera palomas!', anchorSelector: '.barra-superior a.volver-hub' });
+    }
+  } catch {}
+
   try {
     sharedMapApi = await import(/* @vite-ignore */ '/shared/map-loader.js');
     activeSharedMapId = sharedMapApi.getSelectedMapFromUrlOrStorage();
