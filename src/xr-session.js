@@ -495,6 +495,25 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
         hemisphereLight: hemiLight,
         floorY: 0,
         enableLocomotion: false,
+        onboardingSteps: [
+          {
+            id: 'shoot',
+            title: 'Espantá las palomas',
+            body: 'Apuntá y dispará con gatillo o pellizco. ¡No dispares a los pajaritos de colores!',
+            check: (c) => c.anyTriggerPressed || c.anyPinch
+          },
+          {
+            id: 'scope',
+            title: 'Mira óptica y zoom',
+            body: 'Acercá el mando al ojo para apuntar mejor; stick derecho ↑↓ o botón A ajusta el zoom.',
+            check: (c) => c.anyButtonAPressed
+          },
+          {
+            id: 'weapons',
+            title: 'Armas y Menú',
+            body: 'Botón B cambia arma · Agarre lanza granada · Y / palma izq. abre Menú.'
+          }
+        ],
         onExitToHub: () => {
           const s = xrSession;
           if (s) s.end().catch(() => {}).finally(() => { window.location.href = '/'; });
