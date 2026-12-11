@@ -5,6 +5,51 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#1b1a17">
   <title>¡Fuera palomas! — WebXR + Cámara IA</title>
+  <script>
+    if (/[?&](emulate|iwer)=1\b/i.test(location.search) && !window.__vrHubIwerInitialized && !window.xrdevice) {
+      (function () {
+        var origXr = navigator.xr;
+        var proxyXr = null;
+        var ready = (async function () {
+          var urls = ['/shared/vendor/iwer-dev.js', '/shared/iwer-loader.js', 'https://mdp0223.github.io/shared/iwer-loader.js'];
+          for (var i = 0; i < urls.length; i++) {
+            try {
+              var mod = await import(urls[i]);
+              if (mod && typeof mod.ensureIwer === 'function') await mod.ensureIwer({ forceInstall: true });
+              if (window.xrdevice || window.__vrHubIwerInitialized) return true;
+            } catch (_) {}
+          }
+          if (proxyXr && navigator.xr === proxyXr) {
+            try { Object.defineProperty(navigator, 'xr', { value: origXr, configurable: true }); } catch (_) {}
+          }
+          return false;
+        })();
+        window.__vrHubIwerReady = ready;
+        try {
+          proxyXr = {
+            isSessionSupported: function (mode) {
+              return ready.then(function () {
+                var xr = navigator.xr;
+                if (xr && xr !== proxyXr && xr.isSessionSupported) return xr.isSessionSupported(mode);
+                return origXr && origXr.isSessionSupported ? origXr.isSessionSupported(mode) : false;
+              });
+            },
+            requestSession: function (mode, opts) {
+              return ready.then(function () {
+                var xr = navigator.xr;
+                if (xr && xr !== proxyXr && xr.requestSession) return xr.requestSession(mode, opts);
+                if (origXr && origXr.requestSession) return origXr.requestSession(mode, opts);
+                throw new Error('WebXR unavailable');
+              });
+            },
+            addEventListener: function () {},
+            removeEventListener: function () {}
+          };
+          Object.defineProperty(navigator, 'xr', { value: proxyXr, configurable: true });
+        } catch (_) {}
+      })();
+    }
+  </script>
 </head>
 <body>
   <div id="app"></div>
