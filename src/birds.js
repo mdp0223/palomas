@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { createPanel, drawText, PALETTE, PX_PER_M } from './ui3d.js';
 import { getSharedToonGradientMap, makeToonMat } from './stylized-art.js';
+import { createSculptedBirdFromGlb } from './models.js';
 
 const gradientMap = getSharedToonGradientMap();
 const matCache = new Map();
@@ -43,6 +44,9 @@ export const SONG_BIRDS = ['benteveo', 'cardenal', 'celeste'];
 export function createBirdModel(species) {
   const c = SPECIES_COLORS[species] || SPECIES_COLORS.paloma;
   const isSmall = SONG_BIRDS.includes(species);
+  const glbBird = createSculptedBirdFromGlb(species, c, isSmall);
+  if (glbBird) return glbBird;
+
   const root = new THREE.Group();
   const scaler = new THREE.Group();
   scaler.scale.setScalar(isSmall ? 0.5 : species === 'palomon' ? 1.6 : 1);

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { createPanel, disposeTree, drawText, PX_PER_M } from './ui3d.js';
+import { getWeaponModelClone, onPalomasModelsReady } from './models.js';
 import {
   BaseballBatTracker,
   closestPointOnSegment,
@@ -73,38 +74,50 @@ function buildWeaponMesh(kind = 'pistola', { offHand = false } = {}) {
     g.add(m);
   };
 
-  // Cuerpo y cañón del arma
-  box(0.044, 0.052, 0.2, 0x262930, 0, -0.012, 0.01, 0, { roughness: 0.32, metalness: 0.68 });
-  box(0.032, 0.095, 0.036, 0x3a3f48, 0, -0.072, 0.085, 0.34, { roughness: 0.82, metalness: 0.1 });
-  box(0.046, 0.008, 0.16, accent, 0, 0.017, 0.01, 0, { roughness: 0.36, metalness: 0.25 });
-
-  if (kind === 'escopeta') {
-    cyl(0.0095, 0.18, 0x15171a, -0.012, -0.012, -0.14);
-    cyl(0.0095, 0.18, 0x15171a, 0.012, -0.012, -0.14);
+  // Cuerpo y cañón del arma: usar modelo 3D PBR (.glb) si ya está cargado
+  const glbWeapon = getWeaponModelClone(kind);
+  let flashZ = -0.245;
+  let flashY = -0.012;
+  if (glbWeapon) {
+    g.add(glbWeapon.group);
+    flashZ = glbWeapon.muzzleZ;
+    flashY = glbWeapon.muzzleY;
+    // Pequeño indicador de color de arma en el riel superior
+    box(0.022, 0.004, 0.12, accent, 0, 0.019, -0.02, 0, { roughness: 0.34, metalness: 0.45 });
   } else {
-    cyl(0.0115, 0.18, 0x15171a, 0, -0.012, -0.14);
-  }
-  if (kind === 'automatica') {
-    box(0.024, 0.075, 0.032, accent, 0, -0.06, -0.03, -0.2, { roughness: 0.4, metalness: 0.3 });
-  }
+    box(0.044, 0.052, 0.2, 0x262930, 0, -0.012, 0.01, 0, { roughness: 0.32, metalness: 0.68 });
+    box(0.032, 0.095, 0.036, 0x3a3f48, 0, -0.072, 0.085, 0.34, { roughness: 0.82, metalness: 0.1 });
+    box(0.046, 0.008, 0.16, accent, 0, 0.017, 0.01, 0, { roughness: 0.36, metalness: 0.25 });
 
-  if (kind !== 'escopeta') {
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(0.013, 0.004, 8, 20),
-      new THREE.MeshBasicMaterial({ color: accent })
-    );
-    ring.position.set(0, -0.012, -0.232);
-    g.add(ring);
+    if (kind === 'escopeta') {
+      cyl(0.0095, 0.18, 0x15171a, -0.012, -0.012, -0.14);
+      cyl(0.0095, 0.18, 0x15171a, 0.012, -0.012, -0.14);
+    } else {
+      cyl(0.0115, 0.18, 0x15171a, 0, -0.012, -0.14);
+    }
+    if (kind === 'automatica') {
+      box(0.024, 0.075, 0.032, accent, 0, -0.06, -0.03, -0.2, { roughness: 0.4, metalness: 0.3 });
+    }
+
+    if (kind !== 'escopeta') {
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(0.013, 0.004, 8, 20),
+        new THREE.MeshBasicMaterial({ color: accent })
+      );
+      ring.position.set(0, -0.012, -0.232);
+      g.add(ring);
+    }
   }
 
   const flash = new THREE.Mesh(
-    new THREE.SphereGeometry(0.026, 8, 6),
+    new THREE.SphereGeometry(glbWeapon ? 0.036 : 0.026, 8, 6),
     new THREE.MeshBasicMaterial({ color: 0xffe066, transparent: true, opacity: 0.9 })
   );
-  flash.position.set(0, -0.012, -0.245);
+  flash.position.set(0, flashY, flashZ);
   flash.visible = false;
   g.add(flash);
   g.userData.flash = flash;
+  g.userData.isGlb = Boolean(glbWeapon);
 
   // Montura + tubo de mira telescópica física sobre el arma (estilo Ventana Roja: se acerca al ojo)
   box(0.018, 0.022, 0.026, 0x1c1f26, 0, 0.028, -0.08);
@@ -344,6 +357,20 @@ export function createWeaponSystem(session, { sfx, juego }) {
   const handBatMesh = buildWeaponMesh('bate', { offHand: false });
   handBatMesh.visible = false;
   handRigGroup.add(handBatMesh);
+
+  // Refresh held weapon meshes automatically once GLB models finish preloading
+  let glbRefreshToken = 0;
+  onPalomasModelsReady(() => {
+    glbRefreshToken++;
+    for (const c of controles) {
+      if (c.userData?.arma && !c.userData.arma.userData?.isGlb) {
+        c.userData.tipoArma = `__refresh_${glbRefreshToken}`;
+      }
+    }
+    if (handGunMesh && !handGunMesh.userData?.isGlb) {
+      handGunType = `__refresh_${glbRefreshToken}`;
+    }
+  });
   const handBatTracker = new BaseballBatTracker();
   const handGunHolder = new THREE.Group();
   escena.add(handGunHolder);
@@ -1008,7 +1035,7 @@ export function createWeaponSystem(session, { sfx, juego }) {
         if ((wantTomato || wantGrenade) && !handHeldMesh[side].kind) {
           const kind = wantGrenade ? 'grenade' : 'tomato';
           handHeldMesh[side].kind = kind;
-          handHeldMesh[side].mesh = kind === 'grenade' ? buildGrenadeMesh() : buildTomatoMesh();
+          handHeldMesh[side].mesh = kind === 'grenade' ? createGrenadeMesh(1.0) : createTomatoMesh(1.0);
           escena.add(handHeldMesh[side].mesh);
           session.xrKit?.audio?.playUi?.('click', h.palmPos);
         } else if (handHeldMesh[side].kind) {
@@ -1024,7 +1051,7 @@ export function createWeaponSystem(session, { sfx, juego }) {
               vel.y += 1.6;
             }
             if (activeKind === 'grenade' && juego.usarGranada()) {
-              const gm = buildGrenadeMesh();
+              const gm = createGrenadeMesh(1.0);
               gm.position.copy(h.palmPos);
               escena.add(gm);
               flyingGrenades.push({ m: gm, prevPos: h.palmPos.clone(), v: vel, omega: h.angularVelocity.clone(), t: 0, bounces: 0, fuente: handSource(side) });

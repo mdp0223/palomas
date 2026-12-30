@@ -93,7 +93,8 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
       envScene.add(k);
       studioEnvTex = pmrem.fromScene(envScene, 0.04).texture;
       pmrem.dispose();
-      if (tipo !== 'immersive-ar') scene.environment = studioEnvTex;
+      scene.environment = studioEnvTex;
+      scene.environmentIntensity = tipo === 'immersive-ar' ? 0.78 : 0.88;
     } catch {}
   }
 

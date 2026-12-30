@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { getSharedToonGradientMap, getSharedWoodTex, makeToonMat } from './stylized-art.js';
+import { getBatModelClone, getGrenadeModelClone } from './models.js';
 
 const _vA = new THREE.Vector3();
 const _vB = new THREE.Vector3();
@@ -101,6 +102,8 @@ export function createTomatoMesh(scale = 1) {
 }
 
 export function createGrenadeMesh(scale = 1) {
+  const glbGrenade = getGrenadeModelClone(scale);
+  if (glbGrenade) return glbGrenade;
   const a = getAssets();
   const g = new THREE.Group();
   g.add(new THREE.Mesh(a.grenadeBodyGeo, a.grenadeBodyMat));
@@ -125,14 +128,19 @@ export function createBaseballBatMesh() {
   shaft.position.set(0, 0, 0.1);
   root.add(shaft);
 
-  shaft.add(new THREE.Mesh(a.batWoodGeo, a.batWoodMat));
-  const grip = new THREE.Mesh(a.batGripGeo, a.batGripMat);
-  grip.position.y = 0.085;
-  shaft.add(grip);
+  const glbBat = getBatModelClone();
+  if (glbBat) {
+    shaft.add(glbBat);
+  } else {
+    shaft.add(new THREE.Mesh(a.batWoodGeo, a.batWoodMat));
+    const grip = new THREE.Mesh(a.batGripGeo, a.batGripMat);
+    grip.position.y = 0.085;
+    shaft.add(grip);
 
-  const band = new THREE.Mesh(a.batBandGeo, a.batBandMat);
-  band.position.y = 0.6;
-  shaft.add(band);
+    const band = new THREE.Mesh(a.batBandGeo, a.batBandMat);
+    band.position.y = 0.6;
+    shaft.add(band);
+  }
 
   const handleMarker = new THREE.Object3D();
   handleMarker.position.set(0, 0.18, 0);
