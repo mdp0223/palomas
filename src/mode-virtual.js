@@ -693,7 +693,7 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
     fx.cada(dt);
     weapons.cada(dt);
 
-    if (phase === 'jugando' && xrSess?.visibilityState && xrSess.visibilityState !== 'visible') pauseMatch();
+    if (phase === 'jugando' && ((xrSess?.visibilityState && xrSess.visibilityState !== 'visible') || session.xrKit?.isSystemPaused || session.xrKit?.menu?.isOpen)) pauseMatch();
 
     if (phase === 'jugando') {
       match.pasar(dt);
@@ -710,6 +710,7 @@ export function startVirtualPigeons(session, { sfx, guardado, jugador = 'Jugador
     }
   });
 
+  session.alPausar = pauseMatch;
   session.alCerrar = () => {
     if (loadedSharedMap && sharedMapApi) {
       sharedMapApi.unloadSharedMap(session.escena);

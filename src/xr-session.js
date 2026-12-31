@@ -477,7 +477,8 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
     alApretar: null,
     alSoltar: null,
     alAgarrar: null,
-    alSoltarAgarre: null
+    alSoltarAgarre: null,
+    alPausar: null
   };
 
   api.xrKitReady = (async () => {
@@ -515,6 +516,8 @@ export function createXRSession({ modo, tipo, extras = [], espacio = 'local', si
             body: 'Botón B cambia arma · Agarre lanza granada · Y / palma izq. abre Menú.'
           }
         ],
+        onMenuOpen: () => { api.alPausar?.(); },
+        onAutoPause: () => { api.alPausar?.(); },
         onExitToHub: () => {
           const s = xrSession;
           if (s) s.end().catch(() => {}).finally(() => { window.location.href = '/'; });

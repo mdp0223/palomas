@@ -369,6 +369,13 @@ export function startCameraXRPigeons(session, { sfx, guardado, jugador = 'Jugado
   }
 
   cada((now, dt) => {
+    const xrSess = session.sesion?.();
+    if (phase === 'jugando' && ((xrSess?.visibilityState && xrSess.visibilityState !== 'visible') || session.xrKit?.isSystemPaused || session.xrKit?.menu?.isOpen)) {
+      phase = 'pausa';
+      clearTargets();
+      return;
+    }
+    if (phase === 'pausa') return;
     followPanel(session, menuGroup, 0.7, menuTilt, dt);
     followPanel(session, hudGroup, 0.62, 32, dt);
     fx.cada(dt);
